@@ -22,135 +22,46 @@
 """Tests for the logging utilities."""
 
 import logging
-import time
 from unittest import mock
 
 import pytest
 
-from trollflow2.logging import (DEFAULT_LOG_CONFIG, create_logged_process,
-                                logging_on, queued_logging)
+from trollflow2.logging import DEFAULT_LOG_CONFIG, logging_on
 
 
-def test_queued_logging_has_a_listener():
-    """Test that the queued logging has a listener."""
-    with mock.patch("trollflow2.logging.QueueListener", autospec=True) as q_listener:
+def test_logging_on_uses_default_config():
+    """Test that the default config is used when none is given."""
+    with mock.patch("trollflow2.logging.logging.config.dictConfig") as dict_config:
         with logging_on():
-            assert q_listener.called
-            assert q_listener.return_value.start.called
-        assert q_listener.return_value.stop.called
+            pass
+    dict_config.assert_called_once_with(DEFAULT_LOG_CONFIG)
 
 
-def test_queued_logging_stops_listener_on_exception():
-    """Test that queued logging stops the listener even if an exception occurs."""
-    with mock.patch("trollflow2.logging.QueueListener", autospec=True) as q_listener:
+def test_logging_on_keeps_existing_root_handlers():
+    """Test that handlers already attached to the root logger are kept."""
+    handler = logging.NullHandler()
+    root = logging.getLogger()
+    root.addHandler(handler)
+    try:
+        with logging_on():
+            assert handler in root.handlers
+    finally:
+        root.removeHandler(handler)
+
+
+def test_logging_on_resets_logging_on_exception():
+    """Test that the logging is reset even if an exception occurs."""
+    with mock.patch("trollflow2.logging.reset_logging") as reset_logging:
         with pytest.raises(Exception, match="Oh no!"):
             with logging_on():
                 raise Exception("Oh no!")
-        assert q_listener.return_value.stop.called
+    reset_logging.assert_called_once()
 
 
-def test_queued_logging_process_default_config(caplog):
-    """Test default config for queued logging started in a process."""
-    with logging_on():
-        run_subprocess(["logger_1", "logger_2"])
-    assert not duplicate_lines(caplog.text)
-    assert "root debug" in caplog.text
-    assert "logger_1 debug" in caplog.text
-    assert "logger_2 debug" in caplog.text
-
-
-def test_queued_logging_process_custom_config(caplog):
-    """Test default config for queued logging started in a process."""
-    log_config = {
-        "version": 1,
-        "handlers": {
-            "console": {
-                "class": "logging.StreamHandler",
-            },
-        },
-        "loggers": {
-            "": {
-                "level": "WARNING",
-                "handlers": ["console"],
-            },
-            "logger_1": {
-                "level": "DEBUG",
-            },
-            "logger_2": {
-                "level": "INFO",
-            },
-        },
-    }
-
-    with logging_on(log_config):
-        run_subprocess(["logger_1", "logger_2"])
-
-    assert "root debug" not in caplog.text
-    assert "root info" not in caplog.text
-    assert "logger_1 debug" in caplog.text
-    assert "logger_2 debug" not in caplog.text
-    assert "logger_2 info" in caplog.text
-
-
-BUFFERING_LOG_CONFIG = {"version": 1,
-                        "formatters": {"simple": {"format": "%(asctime)s - %(name)s - %(levelname)s - %(message)s"}},
-                        "handlers": {"buffer": {"class": "logging.handlers.BufferingHandler",
-                                                "capacity": 1,
-                                                "formatter": "simple"}},
-                        "root": {"level": "INFO", "handlers": ["buffer"]}}
-
-
-def test_log_config_is_used_when_provided():
-    """Test that the log config is used when provided."""
-    config = BUFFERING_LOG_CONFIG
-
-    logger = logging.getLogger()
-    with mock.patch("logging.handlers.BufferingHandler.emit", autospec=True) as emit:
-        with logging_on(config):
-            assert not emit.called
-            logger.warning("uh oh...")
-            # we wait for the log record to go through the queue listener in
-            # its own thread
-            time.sleep(.01)
-            assert emit.called
-
-
-def test_logging_works(caplog):
-    """Test that the logs get out there."""
-    logger = logging.getLogger("something")
-    message = "oh no :("
-    with logging_on():
-        logger.warning(message)
-    assert message in caplog.text
-
-
-def run_subprocess(loggers):
-    """Run a subprocess."""
-    proc = create_logged_process(target=fun, args=(loggers,))
-    proc.start()
-    proc.join()
-    return proc
-
-
-@queued_logging
-def fun(loggers):
-    """Fake a function to run."""
-    root_logger = logging.getLogger()
-    root_logger.debug("root debug")
-    root_logger.info("root info")
-    root_logger.warning("root warning")
-
-    for log_name in loggers:
-        logger = logging.getLogger(log_name)
-        logger.debug(f"{log_name} debug")
-        logger.info(f"{log_name} info")
-        logger.warning(f"{log_name} warning")
-
-
-def test_logging_works_in_subprocess_not_double(tmp_path):
-    """Test that the logs get to a file, even from a subprocess, without duplicate lines."""
+def test_logging_to_file(tmp_path):
+    """Test that the logs get to a file, with the levels from the config, without duplicate lines."""
     logfile = tmp_path / "mylog"
-    LOG_CONFIG_TO_FILE = {"version": 1,
+    log_config_to_file = {"version": 1,
                           "formatters": {"simple": {"format": "%(asctime)s - %(name)s - %(levelname)s - %(message)s"}},
                           "handlers": {"file": {"class": "logging.FileHandler",
                                                 "filename": logfile,
@@ -162,8 +73,8 @@ def test_logging_works_in_subprocess_not_double(tmp_path):
                                }
                           }
 
-    with logging_on(LOG_CONFIG_TO_FILE):
-        run_subprocess(["foo1", "foo2"])
+    with logging_on(log_config_to_file):
+        log_messages(["foo1", "foo2"])
     with open(logfile) as fd:
         file_contents = fd.read()
 
@@ -179,46 +90,21 @@ def test_logging_works_in_subprocess_not_double(tmp_path):
     assert "foo2 warning" in file_contents
 
 
+def log_messages(loggers):
+    """Log messages on all levels to the root logger and the given *loggers*."""
+    root_logger = logging.getLogger()
+    root_logger.debug("root debug")
+    root_logger.info("root info")
+    root_logger.warning("root warning")
+
+    for log_name in loggers:
+        logger = logging.getLogger(log_name)
+        logger.debug(f"{log_name} debug")
+        logger.info(f"{log_name} info")
+        logger.warning(f"{log_name} warning")
+
+
 def duplicate_lines(contents):
     """Make sure there are no duplicate lines."""
     lines = contents.strip().split("\n")
     return len(lines) != len(set(lines))
-
-
-def test_logging_config_without_loggers(tmp_path):
-    """Test that the log configs without loggers work."""
-    logfile = tmp_path / "mylog"
-    LOG_CONFIG_TO_FILE = {"version": 1,
-                          "formatters": {"simple": {"format": "%(asctime)s - %(name)s - %(levelname)s - %(message)s"}},
-                          "handlers": {"file": {"class": "logging.FileHandler",
-                                                "filename": logfile,
-                                                "formatter": "simple"}},
-                          "root": {"level": "DEBUG", "handlers": ["file"]}
-                          }
-
-    with logging_on(LOG_CONFIG_TO_FILE):
-        run_subprocess(["foo1", "foo2"])
-    with open(logfile) as fd:
-        file_contents = fd.read()
-
-    assert not duplicate_lines(file_contents)
-    assert "root debug" in file_contents
-    assert "root info" in file_contents
-    assert "root warning" in file_contents
-
-
-def test_default_logging_config_works_with_subprocesses(capsys):
-    """Test that the default log config works."""
-    LOG_CONFIG_TO_FILE = DEFAULT_LOG_CONFIG
-    captured = capsys.readouterr()
-    with logging_on(LOG_CONFIG_TO_FILE):
-        proc = run_subprocess(["foo1", "foo2"])
-    captured = capsys.readouterr()
-    assert proc.exitcode == 0
-    err = captured.err
-    assert not duplicate_lines(err)
-    assert "root debug" in err
-    assert "root info" in err
-    assert "root warning" in err
-    assert "foo1 debug" in err
-    assert "foo2 debug" in err

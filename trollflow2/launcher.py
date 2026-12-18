@@ -22,11 +22,12 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>
 """The launcher module.
 
-This delegate the actual running of the plugins to a subprocess to avoid any
-memory buildup.
+This module turns a product list and a set of input files into jobs, and runs
+the configured workers on them. Listening to messages and starting a separate
+process for each of them is left to `pytroll-runner`, see
+`trollflow2.satpy_launcher`.
 """
 
-import argparse
 import ast
 import copy
 import gc
@@ -42,18 +43,10 @@ from queue import Empty
 from urllib.parse import urlsplit
 
 import yaml
-from yaml import BaseLoader, SafeLoader, UnsafeLoader
+from yaml import SafeLoader, UnsafeLoader
 
-try:
-    from posttroll.listener import ListenerContainer
-except ImportError:
-    ListenerContainer = None
-
-from trollflow2 import get_manager
 from trollflow2.dict_tools import (DEFAULT_FORMATS, gen_dict_extract,
                                    plist_iter)
-from trollflow2.logging import (create_logged_process, logging_on,
-                                queued_logging)
 from trollflow2.plugins import AbortProcessing
 
 logger = logging.getLogger(__name__)
@@ -78,18 +71,12 @@ yaml.add_constructor(u'!tuple', tuple_constructor, UnsafeLoader)
 yaml.add_implicit_resolver(u'!tuple', re.compile(tuple_regex), None, UnsafeLoader)
 
 
-def get_test_message(test_message_file):
-    """Read file and retrieve the test message."""
-    msg = None
-    if test_message_file:
-        with open(test_message_file) as fpt:
-            msg = fpt.readline().strip('\n')
-
-    return msg
-
-
 def check_results(produced_files, start_time: datetime, exitcode: int):
-    """Make sure the composites have been saved."""
+    """Make sure the composites have been saved.
+
+    Returns:
+        True if an error was detected, False otherwise.
+    """
     end_time = datetime.now()
     error_detected = False
     try:
@@ -125,6 +112,7 @@ def check_results(produced_files, start_time: datetime, exitcode: int):
         else:
             logger.info(f'All files produced nominally in '
                         f"{elapsed!s}", extra={"time": elapsed})
+    return error_detected
 
 
 def _check_file(saved_file):
@@ -142,113 +130,6 @@ def _check_local_file(saved_file):
         logger.error("Empty file detected: %s", saved_file)
         return True
     return False
-
-
-def generate_messages(connection_parameters):
-    """Generate messages using a ListenerContainer."""
-    listener = _create_listener_from_connection_parameters(connection_parameters)
-    keep_looping = True
-
-    def _signal_handler(signum, frame):
-        nonlocal keep_looping
-        logger.info(
-            "Caught signal to stop processing new messages and to terminate Trollflow2.")
-        keep_looping = False
-
-    signal.signal(signal.SIGTERM, _signal_handler)
-
-    while keep_looping:
-        try:
-            msg = listener.output_queue.get(True, 1)
-            if msg.type in VALID_MESSAGE_TYPES:
-                logger.info("New message received.")
-                logger.debug(f"{str(msg)}")
-                yield msg
-        except KeyboardInterrupt:
-            break
-        except Empty:
-            continue
-
-    listener.stop()
-
-
-def _create_listener_from_connection_parameters(connection_parameters):
-    """Create listener from connection parameters."""
-    topics = connection_parameters['topic']
-    nameserver = connection_parameters.get('nameserver', 'localhost')
-    addresses = connection_parameters.get('addresses')
-    listener = ListenerContainer(
-        addresses=addresses,
-        nameserver=nameserver,
-        topics=topics)
-    return listener
-
-
-class Runner:
-    """Class that handles all the administration around running on a product list."""
-
-    def __init__(self, product_list, connection_parameters=None,
-                 test_message=None, threaded=False):
-        """Set up the runner."""
-        self.product_list = product_list
-        self.connection_parameters = connection_parameters
-        self.test_message = get_test_message(test_message)
-        self.threaded = threaded
-
-    def run(self):
-        """Spawn one or multiple subprocesses or threads to run the jobs from the product list."""
-        messages = self._get_message_iterator()
-
-        if self.threaded:
-            self._run_threaded(messages)
-        else:
-            self._run_subprocess(messages)
-
-    def _get_message_iterator(self):
-        """Get the messages to work on."""
-        if self.test_message:
-            from posttroll.message import Message
-            messages = [Message(rawstr=self.test_message)]
-            self.threaded = True
-        else:
-            self._fill_in_connection_parameters()
-            messages = generate_messages(self.connection_parameters)
-        return messages
-
-    def _fill_in_connection_parameters(self):
-        """Fill in the connection parameters for the message listener."""
-        with open(self.product_list) as fid:
-            config = yaml.load(fid.read(), Loader=BaseLoader)
-        if self.connection_parameters is None:
-            self.connection_parameters = dict()
-        if not self.connection_parameters.get('topic'):
-            self.connection_parameters['topic'] = config['product_list'].pop('subscribe_topics', None)
-
-    def _run_threaded(self, messages):
-        """Run in a thread."""
-        logger.debug("Launching trollflow2 with threads")
-        from threading import Thread
-        self._run_product_list_on_messages(messages, process, Thread)
-
-    def _run_subprocess(self, messages):
-        """Run in a subprocess, with queued logging."""
-        logger.debug("Launching trollflow2 with subprocesses")
-        self._run_product_list_on_messages(messages, queue_logged_process, create_logged_process)
-
-    def _run_product_list_on_messages(self, messages, target_fun, process_creator):
-        """Run the product list on the messages."""
-        for msg in messages:
-            produced_files_queue = get_manager().Queue()
-            kwargs = dict(produced_files=produced_files_queue, prod_list=self.product_list)
-            proc = process_creator(target=target_fun, args=(msg,), kwargs=kwargs)
-            start_time = datetime.now()
-            proc.start()
-            proc.join()
-            try:
-                exitcode = proc.exitcode
-            except AttributeError:
-                exitcode = 0
-            check_results(produced_files_queue, start_time, exitcode)
 
 
 def get_area_priorities(product_list):
@@ -269,7 +150,7 @@ def get_area_priorities(product_list):
 
 def message_to_jobs(msg, product_list):
     """Convert a posttroll message *msg* to a list of jobs given a *product_list*."""
-    input_filenames = _extract_filenames(msg)
+    input_filenames = extract_filenames(msg.data)
     input_mda = msg.data
     return file_list_to_jobs(input_filenames, product_list, input_mda)
 
@@ -321,19 +202,19 @@ def _give_every_product_its_own_formats(product_list):
                 flat_config.get('formats', DEFAULT_FORMATS))
 
 
-def _extract_filenames(msg):
-    """Extract the filenames from *msg*.
+def extract_filenames(mda):
+    """Extract the filenames from message metadata *mda*.
 
-    If the message contains a `filesystem` item, use fsspec to decode it.
+    If the metadata contains a `filesystem` item, use fsspec to decode it.
     """
-    filesystems = list(gen_dict_extract(msg.data, 'filesystem'))
+    filesystems = list(gen_dict_extract(mda, 'filesystem'))
     if filesystems:
-        filenames = [filename for filename in gen_dict_extract(msg.data, 'path')]
+        filenames = [filename for filename in gen_dict_extract(mda, 'path')]
         if not filenames:
-            filenames = [filename for filename in gen_dict_extract(msg.data, 'uid')]
+            filenames = [filename for filename in gen_dict_extract(mda, 'uid')]
         to_open = _create_fs_files(filenames, filesystems)
     else:
-        to_open = [uri for uri in gen_dict_extract(msg.data, 'uri')]
+        to_open = [uri for uri in gen_dict_extract(mda, 'uri')]
 
     return to_open
 
@@ -386,38 +267,6 @@ def get_dask_distributed_client(config):
         logger.debug(f"Using dask distributed client {client!s}")
 
     return client
-
-
-@queued_logging
-def queue_logged_process(msg, prod_list, produced_files):
-    """Run `process` with a queued log."""
-    with suppress(ValueError):
-        signal.signal(signal.SIGUSR1, print_traces)
-        logger.debug("Use SIGUSR1 on pid {} to check the current tracebacks of this subprocess.".format(os.getpid()))
-    try:
-        process(msg, prod_list, produced_files)
-    finally:
-        logging.shutdown()
-
-
-def print_traces(signum, frame):
-    """Print traces for debugging."""
-    import sys
-    import traceback
-    print(f"Got signal {signum} in {frame}, dumping traces.", file=sys.stderr)
-
-    for thread, current_frame in sys._current_frames().items():
-        print('Thread 0x%x' % thread, file=sys.stderr)
-        traceback.print_stack(current_frame, file=sys.stderr)
-        print(file=sys.stderr)
-
-
-def process(msg, prod_list, produced_files):
-    """Process a message."""
-    """Convert a posttroll message *msg* to a list of jobs given a *product_list*."""
-    input_filenames = _extract_filenames(msg)
-    input_mda = msg.data
-    process_files(input_filenames, input_mda, prod_list, produced_files)
 
 
 def process_files(input_filenames, input_mda, prod_list, produced_files):
@@ -548,62 +397,3 @@ def sendmail(config, trace):
     pid = Popen([sendmail, "-t", "-oi"], stdin=PIPE)
     pid.communicate(msg.as_bytes())
     pid.terminate()
-
-
-def launch(args_in):
-    """Launch the processing."""
-    args = parse_args(args_in)
-
-    log_config = _read_log_config(args)
-
-    with logging_on(log_config):
-        logger.info("Launching Satpy-based runner.")
-        product_list = args.pop("product_list")
-        test_message = args.pop("test_message")
-        threaded = args.pop("threaded")
-        connection_parameters = args
-
-        runner = Runner(product_list, connection_parameters, test_message, threaded)
-        runner.run()
-
-
-def _read_log_config(args):
-    log_config = args.pop("log_config", None)
-    if log_config is not None:
-        with open(log_config) as fd:
-            log_config = yaml.safe_load(fd.read())
-    return log_config
-
-
-def parse_args(args_in):
-    """Parse commandline arguments."""
-    parser = argparse.ArgumentParser(
-        description='Launch trollflow2 processing with Satpy listening on the specified Posttroll topic(s)')
-    parser.add_argument("topic", nargs='*',
-                        help="Topic to listen to",
-                        type=str)
-    parser.add_argument("product_list",
-                        help="The yaml file with the product list",
-                        type=str)
-    parser.add_argument("-m", "--test_message",
-                        help="File path with the message used for testing offline. This implies threaded running.",
-                        type=str, required=False)
-    parser.add_argument("-t", "--threaded",
-                        help="Run the product generation in threads instead of processes.",
-                        action='store_true')
-
-    parser.add_argument("-c", "--log-config",
-                        help="Log config file (yaml) to use",
-                        type=str, required=False)
-    parser.add_argument('-n', "--nameserver", required=False, type=str,
-                        help="Nameserver to connect to. Disable by setting to False", default='localhost')
-    parser.add_argument('-a', "--addresses", required=False, type=str,
-                        help=("Add direct TCP port connection.  Can be used several times: "
-                              "'-a tcp://127.0.0.1:12345 -a tcp://123.456.789.0:9013'"),
-                        action="append")
-
-    args = vars(parser.parse_args(args_in))
-    if args['nameserver'].lower() in ('false', 'off', '0'):
-        args['nameserver'] = False
-
-    return args

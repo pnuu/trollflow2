@@ -33,9 +33,6 @@ import pytest
 import yaml
 from yaml import YAMLError
 
-from trollflow2.launcher import launch
-from trollflow2.tests.test_logging import duplicate_lines
-
 try:
     from yaml import UnsafeLoader
 except ImportError:
@@ -43,7 +40,7 @@ except ImportError:
 
 from unittest import mock
 
-from trollflow2.launcher import VALID_MESSAGE_TYPES, generate_messages, process
+from trollflow2.launcher import process_files
 from trollflow2.tests.utils import TestCase
 
 yaml_test1 = """
@@ -448,26 +445,6 @@ class TestMessageToJobs:
             assert extracted_filename == uri
 
 
-def test_subprocess_uses_queued_logging(tmp_path, caplog):
-    """Test that the subprocess logs are handled correctly."""
-    with mock.patch("trollflow2.launcher._create_listener_from_connection_parameters") as listener_creator:
-        from posttroll.message import Message
-        msg = Message("/my/topic", atype="file", data={"filename": "foo"})
-        listener_creator.return_value.output_queue.get.side_effect = [msg, KeyboardInterrupt]
-
-        config_filename = os.fspath(tmp_path / "myconfig.yaml")
-        with open(config_filename, mode="w") as fd:
-            fd.write(yaml_test_minimal)
-        try:
-            launch(["my_topic", config_filename])
-        except KeyboardInterrupt:
-            pass
-        assert "All 0 files produced nominally in" in caplog.text
-        assert config_filename in caplog.text
-        assert "Creating scene" in caplog.text
-        assert not duplicate_lines(caplog.text)
-
-
 pnuus_log_config = """
 version: 1
 formatters:
@@ -485,158 +462,6 @@ loggers:
   "trollflow2":
     level: INFO
 """
-
-
-def test_subprocess_uses_custom_queued_logging(tmp_path, caplog):
-    """Test that the subprocess logs with custom log config are handled correctly."""
-    with mock.patch("trollflow2.launcher._create_listener_from_connection_parameters") as listener_creator:
-        from posttroll.message import Message
-        msg = Message("/my/topic", atype="file", data={"filename": "foo"})
-        listener_creator.return_value.output_queue.get.side_effect = [msg, KeyboardInterrupt]
-
-        config_filename = os.fspath(tmp_path / "myconfig.yaml")
-        with open(config_filename, mode="w") as fd:
-            fd.write(yaml_test_minimal)
-
-        log_config_filename = os.fspath(tmp_path / "mylogconfig.yaml")
-        with open(log_config_filename, mode="w") as fd:
-            fd.write(pnuus_log_config)
-
-        try:
-            launch(["my_topic", config_filename, "-c", log_config_filename])
-        except KeyboardInterrupt:
-            pass
-        assert "All 0 files produced nominally in" in caplog.text
-        assert "Creating scene" in caplog.text
-        assert not duplicate_lines(caplog.text)
-
-
-class TestRun(TestCase):
-    """Test case for running the plugins."""
-
-    def setup_method(self):
-        """Set up the test case."""
-        super().setup_method()
-        self.config = yaml.safe_load(yaml_test1)
-
-    def test_run_does_not_call_process_directly(self):
-        """Test that process is called through Process."""
-        from trollflow2.launcher import Runner
-        with mock.patch("trollflow2.launcher.yaml.load"), \
-                mock.patch("trollflow2.launcher.open"), \
-                mock.patch("trollflow2.launcher.generate_messages") as generate_messages, \
-                mock.patch("trollflow2.launcher.process") as process, \
-                mock.patch("trollflow2.launcher.check_results"), \
-                mock.patch("multiprocessing.get_context"):
-            generate_messages.side_effect = ["foo", KeyboardInterrupt]
-            prod_list = {"product_list": {}}
-            try:
-                runner = Runner(prod_list)
-                runner.run()
-            except KeyboardInterrupt:
-                pass
-            process.assert_not_called()
-
-    def test_run_relies_on_listener(self):
-        """Test running relies on listener."""
-        from trollflow2.launcher import Runner
-        with mock.patch("trollflow2.launcher.yaml.load") as yaml_load, \
-                mock.patch("trollflow2.launcher.open"), \
-                mock.patch("multiprocessing.get_context") as get_context, \
-                mock.patch("trollflow2.launcher.ListenerContainer") as lc_:
-            msg = mock.MagicMock()
-            msg.type = "file"
-            listener = mock.MagicMock()
-            listener.output_queue.get.return_value = msg
-            lc_.return_value = listener
-            proc_ret = mock.MagicMock()
-            get_context.return_value.Process.return_value = proc_ret
-            # stop looping
-            proc_ret.join.side_effect = KeyboardInterrupt
-            yaml_load.return_value = self.config
-            prod_list = {"product_list": {}}
-            try:
-                runner = Runner(prod_list)
-                runner.run()
-            except KeyboardInterrupt:
-                pass
-            listener.output_queue.get.assert_called_once()
-            lc_.assert_called_with(addresses=None, nameserver="localhost",
-                                   topics=["/topic1", "/topic2"])
-            # Subscriber topics are removed from config
-            assert "subscribe_topics" not in self.config["product_list"]
-            # Topics are given as command line option
-            lc_.reset_mock()
-            try:
-                runner = Runner(prod_list, connection_parameters=dict(topic=["/topic3"]))
-                runner.run()
-            except KeyboardInterrupt:
-                pass
-            lc_.assert_called_with(addresses=None, nameserver="localhost",
-                                   topics=["/topic3"])
-
-    def test_run_starts_and_joins_process(self):
-        """Test running."""
-        with run_on_a_simple_product_list(self.config) as (yaml_load, get_context, lc_, proc_ret):
-            proc_ret.start.assert_called_once()
-            proc_ret.join.assert_called_once()
-
-    def test_subprocess_is_spawned(self):
-        """Test that the subprocess is spawned, not forked."""
-        with run_on_a_simple_product_list(self.config) as (yaml_load, get_context, lc_, proc_ret):
-            get_context.assert_called_once_with("spawn")
-
-
-@contextmanager
-def run_on_a_simple_product_list(config):
-    """Run a simple (fake) product list."""
-    from trollflow2.launcher import Runner
-    with mock.patch("trollflow2.launcher.yaml.load") as yaml_load, \
-            mock.patch("trollflow2.launcher.open"), \
-            mock.patch("multiprocessing.get_context") as get_context, \
-            mock.patch("trollflow2.launcher.ListenerContainer") as lc_:
-
-        msg = mock.MagicMock()
-        msg.type = "file"
-        listener = mock.MagicMock()
-        listener.output_queue.get.return_value = msg
-        lc_.return_value = listener
-        proc_ret = mock.MagicMock()
-        get_context.return_value.Process.return_value = proc_ret
-        # stop looping
-        proc_ret.join.side_effect = KeyboardInterrupt
-        yaml_load.return_value = config
-        prod_list = {"product_list": {}}
-        try:
-            runner = Runner(prod_list)
-            runner.run()
-        except KeyboardInterrupt:
-            pass
-        yield yaml_load, get_context, lc_, proc_ret
-
-
-class TestInterruptRun(TestCase):
-    """Test case for running the plugins."""
-
-    def setup_method(self):
-        """Set up the test case."""
-        super().setup_method()
-        self.config = yaml.safe_load(yaml_test1)
-
-    def test_run_keyboard_interrupt(self):
-        """Test interrupting the run with a ctrl-C."""
-        from trollflow2.launcher import Runner
-        with mock.patch("trollflow2.launcher.yaml.load"), \
-                mock.patch("trollflow2.launcher.open"), \
-                mock.patch("trollflow2.launcher.ListenerContainer") as lc_:
-            listener = mock.MagicMock()
-            get = mock.Mock()
-            get.side_effect = KeyboardInterrupt
-            listener.output_queue.get = get
-            lc_.return_value = listener
-            runner = Runner({"product_list": {}})
-            runner.run()
-            listener.stop.assert_called_once()
 
 
 class TestExpand(TestCase):
@@ -728,7 +553,7 @@ product_list:
 
 
 class TestProcess(TestCase):
-    """Test the process function."""
+    """Test the process_files function."""
 
     def setup_method(self):
         """Set up the test."""
@@ -779,49 +604,49 @@ class TestProcess(TestCase):
     def test_plugin_is_stopped_after_processing(self):
         """Test plugin is stopped after processing."""
         self.fake_plugin.stop.assert_not_called()
-        process(self.msg, "prod_list", self.queue)
+        process_files([], self.msg.data, "prod_list", self.queue)
         self.fake_plugin.stop.assert_called_once()
 
     def test_product_list_is_opened(self):
         """Test product list is opened."""
-        process(self.msg, "prod_list", self.queue)
+        process_files([], self.msg.data, "prod_list", self.queue)
         self.open.assert_called_with("prod_list")
 
     def test_yaml_config_is_read_only_once(self):
         """Test that the yaml config is read only once."""
-        process(self.msg, "prod_list", self.queue)
+        process_files([], self.msg.data, "prod_list", self.queue)
         self.yaml.load.assert_called_once()
 
     def test_workers_config_is_passed_down(self):
         """Test that the workers config is used."""
-        process(self.msg, "prod_list", self.queue)
+        process_files([], self.msg.data, "prod_list", self.queue)
         self.file_list_to_jobs.assert_called_with([], {"workers": [{"fun": self.fake_plugin}]}, self.msg.data)
 
     def test_plugin_is_used(self):
         """Test that the plugin is being used."""
-        process(self.msg, "prod_list", self.queue)
+        process_files([], self.msg.data, "prod_list", self.queue)
         self.fake_plugin.assert_called_with({"job1": {}, "processing_priority": 1, "produced_files": self.queue})
 
     def test_dask_client_is_used(self):
         """Test that the dask client is used."""
-        process(self.msg, "prod_list", self.queue)
+        process_files([], self.msg.data, "prod_list", self.queue)
         self.get_dask_distributed_client.assert_called_once()
 
     def test_dask_client_is_closed(self):
         """Test that the dask client is closed."""
-        process(self.msg, "prod_list", self.queue)
+        process_files([], self.msg.data, "prod_list", self.queue)
         self.client.close.assert_called_once()
 
     def test_plugin_with_no_stop_work(self):
         """Test that plugins with no `stop` method (like regular functions) can be used."""
         self.fake_plugin.stop = mock.MagicMock(side_effect=AttributeError("boo"))
-        process(self.msg, "prod_list", self.queue)
+        process_files([], self.msg.data, "prod_list", self.queue)
 
     def test_error_propagation(self):
         """Test that errors are propagated."""
         self.fake_plugin.side_effect = KeyboardInterrupt
         with pytest.raises(KeyboardInterrupt):
-            process(self.msg, "prod_list", self.queue)
+            process_files([], self.msg.data, "prod_list", self.queue)
 
     def test_crash_handler_call(self):
         """Test crash hander call.
@@ -833,7 +658,7 @@ class TestProcess(TestCase):
                                              "handlers": [{"fun": self.sendmail}]}}
         self.expand.return_value = crash_handlers
         with pytest.raises(KeyError):
-            process(self.msg, "prod_list", self.queue)
+            process_files([], self.msg.data, "prod_list", self.queue)
         config = crash_handlers["crash_handlers"]["config"]
         self.sendmail.assert_called_once_with(config, "baz")
 
@@ -841,13 +666,13 @@ class TestProcess(TestCase):
         """Test failure in open() due to a missing config file."""
         self.open.side_effect = IOError
         with pytest.raises(IOError):
-            process(self.msg, "prod_list", self.queue)
+            process_files([], self.msg.data, "prod_list", self.queue)
 
     def test_open_bad_yaml(self):
         """Test failure in yaml.load(), e.g. bad formatting."""
         self.open.side_effect = YAMLError
         with pytest.raises(YAMLError):
-            process(self.msg, "prod_list", self.queue)
+            process_files([], self.msg.data, "prod_list", self.queue)
 
     def test_timeout_in_running_job(self):
         """Test timeout in running job."""
@@ -860,7 +685,7 @@ class TestProcess(TestCase):
         self.expand.return_value = {"workers": [{"fun": self.fake_plugin, "timeout": 0.05}]}
         with pytest.raises(TimeoutError, match="Timeout for .* expired "
                                                "after 0.1 seconds"):
-            process(self.msg, "prod_list", self.queue)
+            process_files([], self.msg.data, "prod_list", self.queue)
         # wait a little to ensure alarm is not raised later
         time.sleep(0.11)
 
@@ -880,7 +705,7 @@ class TestProcess(TestCase):
             {"fun": self.fake_plugin, "timeout": 0.05},
             {"fun": self.fake_plugin},
         ]}
-        process(self.msg, "prod_list", self.queue)
+        process_files([], self.msg.data, "prod_list", self.queue)
         assert calls == ["fast", "slow"]
 
 
@@ -901,7 +726,7 @@ def test_workers_initialized():
                 # `get_dask_distributed_client()` is called just after config reading, so if we get there loading worked
                 gdc.side_effect = StopIteration
                 try:
-                    process(mock.MagicMock(), fname, queue)
+                    process_files([], {}, fname, queue)
                 except StopIteration:
                     pass
         finally:
@@ -1130,108 +955,11 @@ def test_check_results_s3_file_exists(tmp_path, caplog):
         assert mock.call("s3://bucket-name/file12") in s3fs_mock.S3FileSystem.return_value.stat.mock_calls
 
 
-def test_argparse_nameserver_is_none():
-    """Test that "-n false" is sets nameserver as False."""
-    from trollflow2.launcher import parse_args
+def test_check_results_returns_error_status(tmp_path):
+    """Test that check_results tells whether errors were detected."""
+    from trollflow2.launcher import check_results
 
-    res = parse_args(["-n", "false", "product_list.yaml"])
-    assert res["nameserver"] is False
-
-
-def test_launch():
-    """Test launcher.launch()."""
-    with mock.patch("trollflow2.launcher.Runner") as Runner:
-        from trollflow2.launcher import launch
-
-        args_in = ["-n", "localhost", "-a", "localhost:12345", "product_list.yaml"]
-        launch(args_in)
-        # See that the commandline arguments are passed to Runner
-        assert "'nameserver': 'localhost'" in str(Runner.mock_calls)
-        assert "'addresses': ['localhost:12345']" in str(Runner.mock_calls)
-        assert "product_list.yaml" in str(Runner.mock_calls)
-        Runner.return_value.run.assert_called_once()
-
-
-def test_generate_messages():
-    """Test the generate_messages function."""
-    messages = [mock.MagicMock(type=_type) for _type in VALID_MESSAGE_TYPES + ("foo",)]
-    with mock.patch("trollflow2.launcher.ListenerContainer") as lc_:
-        listener = mock.MagicMock()
-        listener.output_queue.get.side_effect = messages + [KeyboardInterrupt]
-        lc_.return_value = listener
-        for msg in generate_messages(connection_parameters=dict(topic=["/topic3"])):
-            assert msg.type in VALID_MESSAGE_TYPES
-
-
-def test_sigterm_generate_messages(tmp_path):
-    """Test that sending sigterm to Trollflow2 stops it."""
-    import os
-    import signal
-    from multiprocessing import Process
-
-    ipc_path = os.fspath(tmp_path / "my_pipe")
-    connection_parameters = {"nameserver": False, "addresses": f"ipc://{ipc_path}", "topic": "/test"}
-
-    proc = Process(target=run_generate_messages, args=(connection_parameters, ))
-    proc.start()
-    # Wait for the message listening loop to start
-    time.sleep(5)
-    assert proc.is_alive()
-    # Send SIGTERM
-    os.kill(proc.pid, signal.SIGTERM)
-    proc.join()
-    assert not proc.is_alive()
-    assert proc.exitcode == 0
-
-
-def run_generate_messages(conn):
-    from trollflow2.launcher import generate_messages
-    for _ in generate_messages(conn):
-        pass
-
-
-def _fake_queue_logged_process(msg, prod_list, produced_files, **kwargs):
-    time.sleep(5.0)
-
-
-def test_runner_executes_worker_successfully(tmp_path):
-    """Test that Runner can successfully spawn a worker process."""
-    from posttroll.message import Message
-
-    from trollflow2.launcher import Runner
-
-    proof_file = tmp_path / "proof.txt"
-    yaml_config = f"""
-    proof_file: {str(proof_file)}
-    product_list:
-      areas:
-        test_area:
-          products:
-            test_product:
-                hello: world
-
-    workers:
-      - fun: !!python/name:trollflow2.tests.test_launcher.touch_worker
-    """
-
-    config_file = tmp_path / "trollflow2.yaml"
-    with open(config_file, "w") as f:
-        f.write(yaml_config)
-
-    msg = Message("/my/topic", atype="file", data={"filename": "foo"})
-    message_file = tmp_path / "message.txt"
-    with open(message_file, "w") as f:
-        f.write(str(msg))
-
-    runner = Runner(config_file, {}, test_message=str(message_file))
-    runner.run()
-
-    assert proof_file.exists(), "The worker process did not create the proof file."
-    with open(proof_file) as f:
-        assert "I ran successfully" in f.read()
-
-
-def touch_worker(job, **kwargs):
-    """A worker that proves it ran by creating a file."""
-    with open(job["product_list"]["proof_file"], "w") as fd:
-        fd.write("I ran successfully inside a process!")
+    start_time = datetime.datetime(1900, 1, 1)
+    assert check_results(FakeQueue(10, 13, tmp_path), start_time, 0) is False
+    assert check_results(FakeQueue(20, 23, tmp_path, skip=[21]), start_time, 0) is True
+    assert check_results(FakeQueue(30, 33, tmp_path), start_time, 1) is True

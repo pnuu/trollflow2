@@ -8,7 +8,8 @@ from unittest import mock
 import pytest
 from trollsift import compose
 
-from trollflow2.cli import cli, parse_args
+from trollflow2.cli import (cli, decode_message_data,
+                            encode_message_data, parse_args)
 from trollflow2.tests.test_launcher import pnuus_log_config
 
 yaml_test_noop = """
@@ -133,9 +134,9 @@ def test_cli_starts_processing_when_files_are_provided(tmp_path, product_list_fi
     new_process = mock.Mock(wraps=process_files)
     mda = {"dish": "pizza"}
     with mock.patch("trollflow2.cli.process_files", new=new_process):
-        with mock.patch("trollflow2.cli.Queue") as q_mock:
-            cli(["-p", os.fspath(product_list_filename), "-m", json.dumps(mda), *files])
-    new_process.assert_called_once_with(files, mda, product_list_filename, q_mock.return_value)
+        exit_code = cli(["-p", os.fspath(product_list_filename), "-m", json.dumps(mda), *files])
+    new_process.assert_called_once_with(files, mda, product_list_filename, mock.ANY)
+    assert exit_code == 0
 
 
 def test_cli_dask_profiler(product_list_filename, tmp_path):
@@ -143,14 +144,13 @@ def test_cli_dask_profiler(product_list_filename, tmp_path):
     from trollflow2.launcher import process_files
     new_process = mock.Mock(wraps=process_files)
     proffile = tmp_path / "dask-prof.html"
-    with (mock.patch("trollflow2.cli.process_files", new=new_process),
-          mock.patch("trollflow2.cli.Queue")):
+    with mock.patch("trollflow2.cli.process_files", new=new_process):
         cli(["-p", os.fspath(product_list_filename), "--dask-profiler",
              os.fspath(proffile), "--dask-resource-profiler", "0.1",
              "-m", json.dumps({"food": "soy"}), "aquafaba", "tempeh"])
     assert proffile.exists()
 
-    
+
 def test_full_chain_cli_is_creating_output_file(tmp_path):
     """Test that the full chain cli is creating an output file."""
     start_time = datetime(2022, 2, 2, 11, 22)
@@ -196,3 +196,57 @@ def datetime_encoder(obj):
         return obj.isoformat()
     except AttributeError:
         raise TypeError(repr(obj) + " is not JSON serializable")
+
+
+def test_message_data_round_trip():
+    """Test that message data survives encoding, as a single command line argument."""
+    mda = {"platform_name": "sat1", "start_time": datetime(2022, 2, 2, 11, 22),
+           "dataset": [{"uri": "/data/file 1", "uid": "file 1"}], "orbit_number": 12345}
+    encoded = encode_message_data(mda)
+    assert not any(char.isspace() or char in "{}" for char in encoded)
+    assert decode_message_data(encoded) == mda
+
+
+def test_cli_uses_files_and_metadata_from_message_data(product_list_filename):
+    """Test that the files and the metadata are taken from the message data, ignoring the files given."""
+    mda = {"platform_name": "sat1", "start_time": datetime(2022, 2, 2, 11, 22),
+           "dataset": [{"uri": "/data/file1"}, {"uri": "/data/file2"}]}
+    with mock.patch("trollflow2.cli.process_files") as process_files:
+        cli(["-p", product_list_filename, "--message-data", encode_message_data(mda), "/data/ignored"])
+    process_files.assert_called_once_with(["/data/file1", "/data/file2"], mda, product_list_filename, mock.ANY)
+
+
+def test_cli_creates_fsspec_files_from_message_data(product_list_filename):
+    """Test that the input files are opened with fsspec when the message data has a filesystem."""
+    filesystem = {"cls": "fsspec.implementations.local.LocalFileSystem", "protocol": "file", "args": []}
+    mda = {"dataset": [{"uri": "file:///data/file1", "uid": "file1", "path": "/data/file1",
+                        "filesystem": filesystem}]}
+    with mock.patch("trollflow2.cli.process_files") as process_files:
+        cli(["-p", product_list_filename, "--message-data", encode_message_data(mda)])
+    files = process_files.call_args[0][0]
+    assert len(files) == 1
+    assert not isinstance(files[0], str)
+    assert os.fspath(files[0]) == "/data/file1"
+
+
+@pytest.mark.parametrize(("contents", "exit_code"), [("zucchini", 0), ("", 1), (None, 1)])
+def test_cli_exit_code_tells_if_files_were_produced_nominally(tmp_path, product_list_filename, contents, exit_code):
+    """Test that the exit code is non-zero when the produced files are empty or missing."""
+    produced_file = tmp_path / "produced.tif"
+    if contents is not None:
+        produced_file.write_text(contents)
+
+    def fake_process_files(files, mda, product_list, produced_files):
+        produced_files.put(os.fspath(produced_file))
+
+    with mock.patch("trollflow2.cli.process_files", new=fake_process_files):
+        assert cli(["-p", product_list_filename, "file1"]) == exit_code
+
+
+def test_cli_dumps_tracebacks_on_sigusr1(product_list_filename):
+    """Test that the tracebacks are dumped when receiving SIGUSR1."""
+    import signal
+    with (mock.patch("trollflow2.cli.process_files"),
+          mock.patch("trollflow2.cli.faulthandler.register") as register):
+        cli(["-p", product_list_filename, "file1"])
+    register.assert_called_once_with(signal.SIGUSR1, all_threads=True)

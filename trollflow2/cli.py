@@ -1,16 +1,21 @@
 """Trollflow2 command line interface."""
 
 import argparse
+import base64
 import contextlib
+import faulthandler
 import json
 import logging
+import signal
+import sys
 from datetime import datetime
 from queue import Queue
 
 import dask.diagnostics
 import yaml
 
-from trollflow2.launcher import logging_on, process_files
+from trollflow2.launcher import check_results, extract_filenames, process_files
+from trollflow2.logging import logging_on
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +34,11 @@ def parse_args(args=None):
     parser.add_argument("-m", "--metadata",
                         help="Metadata (json) to pass on",
                         type=str, required=False, default="{}")
+    parser.add_argument("--message-data",
+                        help="Data of the Posttroll message that triggered the processing, as base64 encoded JSON. "
+                             "When given, the input files and the metadata are read from it, and the files given on "
+                             "the command line are ignored. Used by satpy_launcher.py.",
+                        type=str, required=False, default=None)
     parser.add_argument("-c", "--log-config",
                         help="Log config file (yaml) to use",
                         type=str, required=False, default=None)
@@ -44,10 +54,16 @@ def parse_args(args=None):
 
 
 def cli(args=None):
-    """Command line interface."""
+    """Command line interface.
+
+    Returns:
+        The exit code: 0 if all the files were produced nominally, 1 otherwise.
+    """
     args = parse_args(args)
 
     log_config = _read_log_config(args)
+    _dump_tracebacks_on_sigusr1()
+    files, mda = _get_files_and_metadata(args)
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(logging_on(log_config))
@@ -58,11 +74,47 @@ def cli(args=None):
             profs.append(stack.enter_context(dask.diagnostics.Profiler()))
             if args.dask_resource_profiler:
                 profs.append(stack.enter_context(dask.diagnostics.ResourceProfiler(dt=args.dask_resource_profiler)))
-        process_files(args.files, json.loads(args.metadata, object_hook=datetime_decoder),
-                      args.product_list, produced_files)
+        start_time = datetime.now()
+        process_files(files, mda, args.product_list, produced_files)
+        error_detected = check_results(produced_files, start_time, 0)
     if args.dask_profiler:
         dask.diagnostics.visualize(
             profs, show=False, save=True, filename=args.dask_profiler)
+    return int(error_detected)
+
+
+def _dump_tracebacks_on_sigusr1():
+    """Dump the tracebacks of all the threads to stderr when receiving SIGUSR1."""
+    with contextlib.suppress(AttributeError):  # No SIGUSR1 on Windows
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+
+
+def _get_files_and_metadata(args):
+    """Get the input files and metadata from the parsed command line arguments."""
+    if args.message_data is None:
+        return args.files, json.loads(args.metadata, object_hook=datetime_decoder)
+    mda = decode_message_data(args.message_data)
+    return extract_filenames(mda), mda
+
+
+def encode_message_data(mda):
+    """Encode message data so that it can be passed safely as a single command line argument."""
+    as_json = json.dumps(mda, default=_datetime_encoder)
+    return base64.urlsafe_b64encode(as_json.encode()).decode()
+
+
+def decode_message_data(encoded):
+    """Decode message data encoded with `encode_message_data`."""
+    as_json = base64.urlsafe_b64decode(encoded.encode()).decode()
+    return json.loads(as_json, object_hook=datetime_decoder)
+
+
+def _datetime_encoder(obj):
+    """Encode datetimes into iso format."""
+    try:
+        return obj.isoformat()
+    except AttributeError:
+        raise TypeError(repr(obj) + " is not JSON serializable")
 
 
 def _read_log_config(args):
@@ -94,3 +146,7 @@ def datetime_decoder(datetimes):
         return [x[1] for x in result]
     elif isinstance(datetimes, dict):
         return dict(result)
+
+
+if __name__ == "__main__":
+    sys.exit(cli())

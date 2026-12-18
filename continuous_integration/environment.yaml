@@ -16,4 +16,5 @@ dependencies:
   - pip
   - pip:
     - posttroll
+    - pytroll-runner
     - pytroll-schedule

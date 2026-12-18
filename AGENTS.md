@@ -31,23 +31,23 @@ The CI environment is a conda env built from `continuous_integration/environment
 
 Two console scripts are declared in `pyproject.toml`:
 
-- `satpy_launcher.py` → `trollflow2.satpy_launcher:main` → `trollflow2.launcher.launch`. This is the daemon: it listens on Posttroll topics and processes each incoming file/dataset/collection message.
-- `satpy_cli` → `trollflow2.cli:cli`. One-shot mode that runs the product list against a fixed set of input files supplied on the command line (no Posttroll listener). Useful for reprocessing and for the dask profiler flags.
+- `satpy_launcher.py` → `trollflow2.satpy_launcher:main`. This is the daemon: it listens on Posttroll topics and, through `pytroll-runner`, runs `satpy_cli` in a new process for each incoming file/dataset/collection message.
+- `satpy_cli` → `trollflow2.cli:cli`. Runs the product list once, either against input files and metadata supplied on the command line (reprocessing, dask profiler flags) or against a message passed with `--message-data` (by the daemon). Exits non-zero if any produced file is missing or empty.
 
-Both funnel into the same `process_files` → `file_list_to_jobs` → `process_jobs` pipeline inside `trollflow2/launcher.py`.
+All processing happens in `satpy_cli`, in the `process_files` → `file_list_to_jobs` → `process_jobs` pipeline inside `trollflow2/launcher.py`.
 
 ## Architecture
 
 Trollflow2 is a **YAML-configured pipeline runner around Satpy**. The user writes a *product list* (see `examples/pl.yaml`); the launcher turns each incoming Posttroll message into one or more *jobs* and pushes each job through an ordered list of *worker* callables (the "plugins").
 
-### The run loop (`trollflow2/launcher.py`)
+### The run loop (`trollflow2/satpy_launcher.py`, `trollflow2/cli.py`, `trollflow2/launcher.py`)
 
-1. `Runner.run()` either iterates the Posttroll listener (`generate_messages`) or replays a single test message.
-2. For every message, a **new subprocess** is spawned via `create_logged_process` (multiprocessing `spawn` context) that runs `queue_logged_process` → `process` → `process_files`. Threaded mode (`--threaded` / `-t`) exists for tests and short jobs; production uses subprocesses to prevent memory buildup between scenes.
+1. `satpy_launcher.launch` builds a posttroll subscriber (`generate_messages`; topics from the CLI or `product_list.subscribe_topics`) or reads messages from a file (`-m`), and hands them to `pytroll_runner.run_on_messages`. That runs a `ThreadPool` of `product_list.runner_workers` threads (default 1), each starting one **subprocess** per message, which prevents memory buildup between scenes. The pool consumes the message generator in a worker thread, so anything needing the main thread (signal handlers) must happen before the generator is returned.
+2. pytroll-runner 0.3.x only passes the message's files to the command and `str.format`s the command with the message data. `adapt_message` therefore turns every message into a `dataset` message carrying the file names and the **whole original message data**, base64-encoded under `_trollflow2_message_data`, and the command is `python -m trollflow2.cli -p <product list> --message-data {_trollflow2_message_data}`. `satpy_cli` decodes it (`decode_message_data`) and gets the input files with `launcher.extract_filenames`, which also builds fsspec `FSFile`s when the message has a `filesystem`.
 3. `process_files` reads and expands the YAML product list with `UnsafeLoader` (custom `!tuple` constructor + `expand()` to deep-copy YAML aliases so per-area mutations don't leak), optionally creates a dask distributed client from `dask_distributed.class`/`settings`, then calls `file_list_to_jobs` and `process_jobs`.
 4. `file_list_to_jobs` fans a message out **by area priority** (each `areas.<area>.priority` value, default 999). Areas that share a priority are grouped into one job dict; lower numbers run first. Each priority group produces a *job dict* containing `input_filenames`, `input_mda`, and a scoped `product_list` (only that priority's areas).
 5. `process_jobs` walks the `workers:` list and calls each worker's `fun(job, **kwargs)` in order, threading the same `job` dict through the whole chain. If a worker raises `AbortProcessing`, the remaining workers for that priority are skipped but processing continues with the next priority. A per-worker `timeout` (seconds) is enforced with `SIGALRM`.
-6. After the subprocess exits, `check_results` drains the `produced_files` multiprocessing Queue and checks each URI (local file via `os.path.getsize`, `s3://` via `trollflow2.plugins.s3.check_s3_file`). Empty or missing files become errors.
+6. After `process_files`, `satpy_cli` calls `check_results`, which drains the `produced_files` queue (a plain `queue.Queue`) and checks each URI (local file via `os.path.getsize`, `s3://` via `trollflow2.plugins.s3.check_s3_file`). Empty or missing files become errors and a non-zero exit code. pytroll-runner ignores the exit code, so all error reporting happens in `satpy_cli` itself.
 
 ### Worker (plugin) contract (`trollflow2/plugins/__init__.py`)
 
@@ -59,20 +59,20 @@ Trollflow2 is a **YAML-configured pipeline runner around Satpy**. The user write
 
 ### Save + publish
 
-- `save_datasets` collects delayed Satpy write results, optionally writes through `staging_zone`/`use_tmp_file` (via the `prepared_filename` context and the `renamed_files` post-rename context), computes them together with `satpy.writers.compute_writer_results`, and pushes the final filenames onto `job['produced_files']` (the multiprocessing Queue). `call_on_done` callbacks (`callback_log`, `callback_move`, `callback_close`) can be wired for post-write actions; `early_moving: True` moves files as each writer finishes rather than after the whole scene.
+- `save_datasets` collects delayed Satpy write results, optionally writes through `staging_zone`/`use_tmp_file` (via the `prepared_filename` context and the `renamed_files` post-rename context), computes them together with `satpy.writers.compute_writer_results`, and pushes the final filenames onto `job['produced_files']` (a `queue.Queue`). `call_on_done` callbacks (`callback_log`, `callback_move`, `callback_close`) can be wired for post-write actions; `early_moving: True` moves files as each writer finishes rather than after the whole scene.
 - `FilePublisher` (class-based worker) publishes a Posttroll `file` message per produced file, composing the topic from `publish_topic` using `trollsift.compose`, and additionally emits `dispatch` messages for each entry in `formats[*].dispatch`.
 
 ### Logging
 
-Trollflow2 uses **queued logging** across subprocesses (see `trollflow2/logging.py`). The parent installs a `QueueListener`; each subprocess installs a `QueueHandler` writing to the shared `multiprocessing.Manager` queue created by the `get_manager()` singleton in `trollflow2/__init__.py`. The `queued_logging` decorator on `queue_logged_process` pops `log_queue`/`log_config` from kwargs before calling `process`. `SIGUSR1` sent to a subprocess dumps tracebacks of all threads (see `print_traces`).
+`trollflow2.logging.logging_on` configures logging from a dict config (default `DEFAULT_LOG_CONFIG`), keeping handlers already on the root logger (pytest's caplog). The launcher passes its `-c` log config on to `satpy_cli`, which logs by itself. pytroll-runner captures the subprocess's stdout/stderr and logs each line at DEBUG on the `pytroll-runner` logger; `_pass_through_child_output` writes those lines to the launcher's stderr as-is, so console logs aren't formatted twice.
 
 ### Subprocess signalling
 
-- Send `SIGTERM` to the launcher to stop accepting new messages and exit after the current job completes.
-- Send `SIGUSR1` to a running worker subprocess to dump all thread tracebacks to stderr.
+- Send `SIGTERM` to the launcher to stop accepting new messages; it exits once the messages already received are processed.
+- Send `SIGUSR1` to a running `satpy_cli` (`python -m trollflow2.cli`) process to dump all thread tracebacks to stderr (`faulthandler`).
 
 ## Testing notes
 
-- Tests live in `trollflow2/tests/`. `test_trollflow2.py` covers plugins, `test_launcher.py` covers the run loop and YAML handling, `test_logging.py` covers the queued logging setup, `test_s3_plugins.py` covers the S3 helpers, `test_cli.py` covers the one-shot CLI.
+- Tests live in `trollflow2/tests/`. `test_trollflow2.py` covers plugins, `test_launcher.py` covers job creation, the worker loop and YAML handling, `test_satpy_launcher.py` covers the pytroll-runner daemon (including an end-to-end run spawning `satpy_cli`), `test_logging.py` covers the logging setup, `test_s3_plugins.py` covers the S3 helpers, `test_cli.py` covers the one-shot CLI.
 - Ruff is configured to allow `assert` in tests (`per-file-ignores` in `pyproject.toml`).
 - The test env pulls `pytroll-schedule`, `s3fs`, `netcdf4`, `bokeh`, `rasterio` in addition to the runtime deps — several plugins import these lazily and their tests will skip / error without them.
