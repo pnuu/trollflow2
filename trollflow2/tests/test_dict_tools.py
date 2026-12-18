@@ -38,7 +38,9 @@ try:
 except ImportError:
     pass
 
-from trollflow2.launcher import read_config
+from yaml import SafeLoader
+
+from trollflow2.tests.utils import read_internal_config
 
 yaml_test1 = """
 product_list:
@@ -166,7 +168,7 @@ class TestProdList:
     def test_iter(self):
         """Test plist_iter."""
         from trollflow2.dict_tools import plist_iter
-        prodlist = read_config(raw_string=yaml_test1)["product_list"]
+        prodlist = read_internal_config(yaml_test1, Loader=SafeLoader)["product_list"]
         expected = [{"areaname": "euron1_in_fname", "area": "euron1", "productname": "cloud_top_height_in_fname", "product": "cloud_top_height",  # noqa
                      "min_coverage": 20.0, "something": "foo",
                      "output_dir": "/tmp/satdmz/pps/www/latest_2018/", "format": "png", "writer": "simple_image",
@@ -187,7 +189,7 @@ class TestProdList:
         for res, exp in zip(plist_iter(prodlist), expected):
             assert res[0] == exp
 
-        prodlist = read_config(raw_string=yaml_test2)["product_list"]
+        prodlist = read_internal_config(yaml_test2, Loader=SafeLoader)["product_list"]
         for res, exp in zip(plist_iter(prodlist), expected):
             assert res[0] == exp
 
@@ -197,7 +199,7 @@ class TestConfigValue:
 
     def setup_method(self):
         """Set up the test case."""
-        self.prodlist = read_config(raw_string=yaml_test1)
+        self.prodlist = read_internal_config(yaml_test1, Loader=SafeLoader)
         self.path = "/product_list/areas/germ/products/cloudtype"
 
     def test_config_value_same_level(self):

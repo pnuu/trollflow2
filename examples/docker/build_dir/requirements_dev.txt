@@ -8,6 +8,7 @@ git+https://github.com/pytroll/satpy.git#egg=satpy
 git+https://github.com/pytroll/posttroll.git#egg=posttroll
 git+https://github.com/pytroll/pytroll-schedule.git#egg=pytroll-schedule
 git+https://github.com/pytroll/pytroll-collectors.git#egg=pytroll-collectors
+git+https://github.com/pytroll/pytroll-runner.git#egg=pytroll-runner
 git+https://github.com/pytroll/trollmoves.git#egg=trollmoves
 git+https://github.com/pytroll/trollflow2.git#egg=trollflow2
 git+https://github.com/Supervisor/supervisor.git#egg=supervisor

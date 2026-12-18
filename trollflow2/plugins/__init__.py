@@ -26,7 +26,7 @@ import pathlib
 from contextlib import contextmanager, nullcontext, suppress
 from logging import getLogger
 from tempfile import NamedTemporaryFile
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 with suppress(ImportError):
     import hdf5plugin  # noqa
@@ -36,8 +36,6 @@ import dask.array as da
 import dpath
 import rasterio
 from dask.delayed import Delayed
-from posttroll.message import Message
-from posttroll.publisher import create_publisher_from_dict_config
 from pyorbital.astronomy import sun_zenith_angle
 from pyresample.area_config import AreaNotFound
 from pyresample.boundary import Boundary
@@ -97,6 +95,17 @@ def create_scene(job):
         job['scene'] = Scene(filenames=job['input_filenames'], **conf)
     except ValueError as err:
         raise AbortProcessing("Failed creating scene: %s" % str(err))
+    _add_scene_metadata_to_input_mda(job)
+
+
+def _add_scene_metadata_to_input_mda(job):
+    """Add the time and sensor metadata of the scene to the input metadata, unless already given."""
+    scn = job['scene']
+    mda = job.setdefault('input_mda', {})
+    mda.setdefault('start_time', scn.start_time)
+    mda.setdefault('end_time', scn.end_time)
+    sensors = sorted(scn.sensor_names)
+    mda.setdefault('sensor', sensors[0] if len(sensors) == 1 else sensors)
 
 
 def load_composites(job):
@@ -119,6 +128,18 @@ def load_composites(job):
         logger.debug('Loading %s at resolution %s', str(composites), str(resolution))
         scn.load(composites, resolution=resolution, generate=generate, **extra_args)
     job['scene'] = scn
+    _add_platform_name_to_input_mda(job)
+
+
+def _add_platform_name_to_input_mda(job):
+    """Add the platform name of the loaded data to the input metadata, unless already given."""
+    mda = job.setdefault('input_mda', {})
+    if 'platform_name' in mda:
+        return
+    for dataset in job['scene'].values():
+        if 'platform_name' in dataset.attrs:
+            mda['platform_name'] = dataset.attrs['platform_name']
+            return
 
 
 def aggregate(job):
@@ -308,7 +329,7 @@ def save_dataset(scns, fmat, fmat_config, renames, compute=False):
             kwargs = format_decoration(fmat, fmat_config)
             # these keyword arguments are used by the trollflow2 plugin but not
             # by satpy writers
-            for name in {"fname_pattern", "dispatch", "output_dir",
+            for name in {"fname_pattern", "output_dir",
                          "use_tmp_file", "staging_zone"}:
                 kwargs.pop(name, None)
             if isinstance(fmat['product'], (tuple, list, set)):
@@ -388,7 +409,7 @@ def save_datasets(job):
     Other arguments defined in the job list (either directly under
     ``product_list``, or under ``formats``) are passed on to the satpy writer.  The
     arguments ``use_tmp_file``, ``staging_zone``, ``output_dir``,
-    ``fname_pattern``, and ``dispatch`` are never passed to the writer.
+    and ``fname_pattern`` are never passed to the writer.
     """
     scns = job['resampled_scenes']
     objs = []
@@ -483,121 +504,6 @@ def _apply_callbacks_to_multiple_sources_and_targets(sources, targets, callbacks
         delayed = da.store(src, targ, compute=False)
         delayeds.append(_apply_callbacks_to_delayed(delayed, callbacks, targ, *args))
     return delayeds
-
-
-def product_missing_from_scene(product, scene):
-    """Check if product is missing from the scene."""
-    if not isinstance(product, (tuple, list)):
-        product = (product, )
-    if all(prod not in scene for prod in product):
-        return True
-    return False
-
-
-class FilePublisher:
-    """Publisher for generated files."""
-
-    def __init__(self, port=0, nameservers=""):
-        """Create new instance."""
-        self.pub = None
-        self.port = port
-        self.nameservers = nameservers
-        self.__setstate__({'port': port, 'nameservers': nameservers})
-
-    def __setstate__(self, kwargs):
-        """Set things running even when loading from YAML."""
-        logger.debug('Starting publisher')
-        self.port = kwargs.get('port', 0)
-        self.nameservers = kwargs.get('nameservers', "")
-        self.pub = create_publisher_from_dict_config(
-            {
-                'port': self.port,
-                'nameservers': self.nameservers,
-                'name': 'l2processor',
-            }
-        )
-        self.pub.start()
-
-    @staticmethod
-    def create_message(fmat, mda):
-        """Create a message topic and mda."""
-        from urllib.parse import urlparse
-
-        topic_pattern = fmat["publish_topic"]
-        file_mda = mda.copy()
-        file_mda.update(fmat.get('extra_metadata', {}))
-
-        if urlparse(fmat['filename']).scheme != '':
-            file_mda['uri'] = fmat['filename']
-        else:
-            file_mda['uri'] = os.path.abspath(fmat['filename'])
-
-        file_mda['uid'] = os.path.basename(fmat['filename'])
-        file_mda['product'] = fmat['product']
-        file_mda['area'] = fmat['area']
-        for key in ['productname', 'areaname', 'format']:
-            try:
-                file_mda[key] = fmat[key]
-            except KeyError:
-                pass
-        for extra_info in ['area_coverage_percent', 'area_sunlight_coverage_percent']:
-            try:
-                file_mda[extra_info] = fmat[extra_info]
-            except KeyError:
-                pass
-
-        topic = compose(topic_pattern, fmat)
-        return topic, file_mda
-
-    @staticmethod
-    def create_dispatch_uri(ditem, fmat):
-        """Create a uri from dispatch info."""
-        path = compose(ditem['path'], fmat)
-        netloc = ditem.get('hostname', '')
-
-        return urlunsplit((ditem.get('scheme', ''), netloc, path, '', ''))
-
-    def send_dispatch_messages(self, fmat, fmat_config, topic, file_mda):
-        """Send dispatch messages corresponding to a file."""
-        for dispatch_item in fmat_config.get('dispatch', []):
-            mda = {
-                'file_mda': file_mda,
-                'source': fmat_config['filename'],
-                'target': self.create_dispatch_uri(dispatch_item, fmat)
-                }
-            msg = Message(topic, 'dispatch', mda)
-            logger.debug('Sending dispatch order: %s', str(msg))
-            self.pub.send(str(msg))
-
-    def __call__(self, job):
-        """Call the publisher."""
-        mda = job['input_mda'].copy()
-        mda.pop('dataset', None)
-        mda.pop('collection', None)
-        for fmat, fmat_config in plist_iter(job['product_list']['product_list'], mda):
-            resampled_scene = job['resampled_scenes'].get(fmat['area'], [])
-            if product_missing_from_scene(fmat['product'], resampled_scene):
-                logger.debug('Not publishing missing product %s.', str(fmat))
-                continue
-            try:
-                topic, file_mda = self.create_message(fmat, mda)
-            except KeyError:
-                logger.debug('Could not create a message for %s.', str(fmat))
-                continue
-            msg = Message(topic, 'file', file_mda)
-            logger.info('Publishing %s', str(msg))
-            self.pub.send(str(msg))
-            self.send_dispatch_messages(fmat, fmat_config, topic, file_mda)
-
-    def stop(self):
-        """Stop the publisher."""
-        if self.pub:
-            self.pub.stop()
-            self.pub = None
-
-    def __del__(self):
-        """Stop the publisher when last reference is deleted."""
-        self.stop()
 
 
 def covers(job):

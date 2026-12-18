@@ -2,12 +2,11 @@ Log configuration
 -----------------
 
 By default Trollflow2 will log everything in all the used packages and modules from DEBUG level and above
-to the console. Both ``satpy_launcher.py`` and ``satpy_cli`` have the possibility for user-defined log configuration
-via the `-c` option. The log configuration is given in a YAML file. See below for examples to build up from.
+to the console. ``satpy_cli`` has the possibility for user-defined log configuration via the `-c` option. The log
+configuration is given in a YAML file. See below for examples to build up from.
 
-``satpy_launcher.py`` passes its log configuration on to the ``satpy_cli`` processes doing the actual processing.
-These processes write their log messages themselves, and whatever they write to the console is passed through to
-the console of ``satpy_launcher.py`` as-is.
+When ``satpy_cli`` is run by pytroll-runner, pytroll-runner logs whatever ``satpy_cli`` writes to the console at
+DEBUG level, see :doc:`launcher`.
 
 Log verbosity
 +++++++++++++
@@ -48,8 +47,8 @@ Finer control for different loggers (packages and their modules) can be controll
 Logging to a file
 +++++++++++++++++
 
-As ``satpy_launcher.py`` and the ``satpy_cli`` processes it starts all write to the same log file, use a handler
-that can share the file between processes, such as ``logging.handlers.WatchedFileHandler`` together with
+When pytroll-runner runs several ``satpy_cli`` processes at the same time, they all write to the same log file.
+Use then a handler that can share the file between processes, such as ``logging.handlers.WatchedFileHandler`` with
 ``logrotate``, or log to the console or to syslog. The rotating file handlers, like the one in the example below,
 can lose messages when the file is rotated while a ``satpy_cli`` process is running.
 

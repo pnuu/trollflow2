@@ -27,10 +27,9 @@ classifiers = [
 ]
 dependencies = [
     "dpath>=2.1.0",
-    "posttroll>=1.10.0",
     "pyorbital",
-    # The launcher uses run_on_messages(), which is not a documented API, so stay within a minor version
-    "pytroll-runner>=0.3,<0.4",
+    # Runs satpy_cli on the files of incoming messages and publishes the produced files
+    "pytroll-runner>=0.3",
     "pyyaml",
     "satpy>=0.32.0",
     "trollsift",
@@ -38,7 +37,6 @@ dependencies = [
 
 [project.scripts]
 satpy_cli = "trollflow2.cli:cli"
-"satpy_launcher.py" = "trollflow2.satpy_launcher:main"
 
 [project.urls]
 Homepage = "https://github.com/pytroll/trollflow2"
@@ -46,6 +44,7 @@ Homepage = "https://github.com/pytroll/trollflow2"
 [dependency-groups]
 test = [
     "pytest>=8.3.5",
+    "posttroll>=1.10.0",
     "rasterio>=1.4.3",
     "pytroll-schedule",
     "s3fs>=2025.9.0",

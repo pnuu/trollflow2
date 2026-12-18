@@ -1,0 +1,43 @@
+# pytroll-runner configuration for running trollflow2 on incoming messages:
+#
+#   pytroll-runner examples/runner.yaml -l log_config.yaml
+#
+# pytroll-runner runs the command in a new process for every `file` or
+# `dataset` message received, with the files of the message appended to it,
+# and publishes the files satpy_cli reports to have produced.  Run one
+# pytroll-runner for each product list (i.e. area).
+
+subscriber_config:
+  topics:
+    - /segment/avhrr/1b
+  # Connect directly to a publisher instead of using the nameserver
+  # nameserver: false
+  # addresses:
+  #   - tcp://localhost:40000
+
+script:
+  # Message metadata is given to satpy_cli with `--mda KEY={key}`.  pytroll-runner
+  # fills the values in with `str.format`, and splits the command on whitespace,
+  # so the values can't contain spaces: format times in a compact ISO format,
+  # eg. `--mda start_time={start_time:%Y%m%dT%H%M%S}`.
+  # NOTE: every key used here must be in every message, as a message missing
+  # one of them stops pytroll-runner altogether.
+  command: >-
+    satpy_cli -p /etc/trollflow2/omerc_bb.yaml -c /etc/trollflow2/log_config.yaml
+    --mda platform_name={platform_name}
+    --mda orbit_number={orbit_number}
+  # The number of messages processed at the same time
+  workers: 1
+
+publisher_config:
+  # satpy_cli prints a line like this for every file it produced nominally
+  output_files_log_regex: "Written output file : (.*)"
+  # One `file` message is published for a single produced file, and one
+  # `dataset` message for several.  The messages have the metadata of the
+  # incoming message, and the static metadata below.
+  topic: /image/omerc_bb
+  static_metadata:
+    area: omerc_bb
+  publisher_settings:
+    nameservers: false
+    port: 40002

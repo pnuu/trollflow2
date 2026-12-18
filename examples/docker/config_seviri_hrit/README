@@ -24,5 +24,12 @@ the required files to produce the images.
 trollflow2_seviri_hrit.yaml
 --------------------------------------------------
 
-Definition of the products to be generated: composites, target areas,
+Definition of the products to be generated: composites, target area,
 file formats, filename patterns.
+
+runner_seviri_hrit.yaml and runner_logging.yaml
+-----------------------------------------------
+
+Configuration file for pytroll-runner, which runs trollflow2 (satpy_cli)
+on the files of each message from segment_gatherer and publishes the
+produced images, and logging config for it.

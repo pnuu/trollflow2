@@ -1,9 +1,15 @@
-"""Trollflow2 command line interface."""
+"""Trollflow2 command line interface.
+
+Runs a product list on a set of files. To process the files of incoming
+Posttroll messages and to publish the produced files, run this with
+`pytroll-runner`, using a regex matching the lines starting with
+`WRITTEN_FILE_PREFIX` to find the produced files, see `examples/runner.yaml`.
+"""
 
 import argparse
-import base64
 import contextlib
 import faulthandler
+import io
 import json
 import logging
 import signal
@@ -14,10 +20,12 @@ from queue import Queue
 import dask.diagnostics
 import yaml
 
-from trollflow2.launcher import check_results, extract_filenames, process_files
+from trollflow2.launcher import check_results, process_files
 from trollflow2.logging import logging_on
 
 logger = logging.getLogger(__name__)
+# The prefix of the lines in the output telling the files that were produced nominally
+WRITTEN_FILE_PREFIX = "Written output file : "
 
 
 def parse_args(args=None):
@@ -34,11 +42,11 @@ def parse_args(args=None):
     parser.add_argument("-m", "--metadata",
                         help="Metadata (json) to pass on",
                         type=str, required=False, default="{}")
-    parser.add_argument("--message-data",
-                        help="Data of the Posttroll message that triggered the processing, as base64 encoded JSON. "
-                             "When given, the input files and the metadata are read from it, and the files given on "
-                             "the command line are ignored. Used by satpy_launcher.py.",
-                        type=str, required=False, default=None)
+    parser.add_argument("--mda",
+                        help="A metadata item to pass on, as KEY=VALUE. Can be given several times, and overrides "
+                             "the items given with --metadata. The value is read as JSON if possible, as a "
+                             "datetime if it is in ISO format, and as a string otherwise.",
+                        type=_parse_mda_item, action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("-c", "--log-config",
                         help="Log config file (yaml) to use",
                         type=str, required=False, default=None)
@@ -63,7 +71,8 @@ def cli(args=None):
 
     log_config = _read_log_config(args)
     _dump_tracebacks_on_sigusr1()
-    files, mda = _get_files_and_metadata(args)
+    mda = json.loads(args.metadata, object_hook=datetime_decoder)
+    mda.update(args.mda)
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(logging_on(log_config))
@@ -75,8 +84,10 @@ def cli(args=None):
             if args.dask_resource_profiler:
                 profs.append(stack.enter_context(dask.diagnostics.ResourceProfiler(dt=args.dask_resource_profiler)))
         start_time = datetime.now()
-        process_files(files, mda, args.product_list, produced_files)
-        error_detected = check_results(produced_files, start_time, 0)
+        process_files(args.files, mda, args.product_list, produced_files)
+        nominal_files, error_detected = check_results(produced_files, start_time)
+    for filename in nominal_files:
+        print(WRITTEN_FILE_PREFIX + filename, flush=True)
     if args.dask_profiler:
         dask.diagnostics.visualize(
             profs, show=False, save=True, filename=args.dask_profiler)
@@ -85,36 +96,21 @@ def cli(args=None):
 
 def _dump_tracebacks_on_sigusr1():
     """Dump the tracebacks of all the threads to stderr when receiving SIGUSR1."""
-    with contextlib.suppress(AttributeError):  # No SIGUSR1 on Windows
+    # No SIGUSR1 on Windows, and no file descriptor when stderr is replaced, eg. in tests
+    with contextlib.suppress(AttributeError, io.UnsupportedOperation):
         faulthandler.register(signal.SIGUSR1, all_threads=True)
 
 
-def _get_files_and_metadata(args):
-    """Get the input files and metadata from the parsed command line arguments."""
-    if args.message_data is None:
-        return args.files, json.loads(args.metadata, object_hook=datetime_decoder)
-    mda = decode_message_data(args.message_data)
-    return extract_filenames(mda), mda
-
-
-def encode_message_data(mda):
-    """Encode message data so that it can be passed safely as a single command line argument."""
-    as_json = json.dumps(mda, default=_datetime_encoder)
-    return base64.urlsafe_b64encode(as_json.encode()).decode()
-
-
-def decode_message_data(encoded):
-    """Decode message data encoded with `encode_message_data`."""
-    as_json = base64.urlsafe_b64decode(encoded.encode()).decode()
-    return json.loads(as_json, object_hook=datetime_decoder)
-
-
-def _datetime_encoder(obj):
-    """Encode datetimes into iso format."""
+def _parse_mda_item(item):
+    """Parse a KEY=VALUE metadata item."""
+    key, sep, value = item.partition("=")
+    if not key or not sep:
+        raise argparse.ArgumentTypeError(f"Metadata items must be given as KEY=VALUE, got {item!r}.")
     try:
-        return obj.isoformat()
-    except AttributeError:
-        raise TypeError(repr(obj) + " is not JSON serializable")
+        value = json.loads(value)
+    except ValueError:
+        pass
+    return key, datetime_decoder([value])[0]
 
 
 def _read_log_config(args):

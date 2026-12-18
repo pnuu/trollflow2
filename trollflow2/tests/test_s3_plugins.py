@@ -27,8 +27,8 @@ from unittest import mock
 
 import pytest  # noqa
 
-from trollflow2.launcher import read_config
-from trollflow2.tests.utils import create_filenames_and_topics
+from trollflow2.tests.utils import (create_filenames_and_topics,
+                                   read_internal_config)
 
 yaml_test_s3_uploader_plain = """
 product_list:
@@ -76,7 +76,7 @@ def test_s3_uploader_update_filenames():
     from trollflow2.dict_tools import plist_iter
     from trollflow2.plugins.s3 import uploader
 
-    product_list = read_config(raw_string=yaml_test_s3_uploader_plain, Loader=UnsafeLoader)
+    product_list = read_internal_config(yaml_test_s3_uploader_plain, Loader=UnsafeLoader)
     job = {"product_list": product_list, "input_mda": input_mda.copy()}
     _ = create_filenames_and_topics(job)
 
@@ -91,7 +91,7 @@ def test_s3_uploader_update_filenames():
 def test_s3_uploader_move():
     """Test that S3 mover is moving the file."""
     from yaml import UnsafeLoader
-    product_list = read_config(raw_string=yaml_test_s3_uploader_plain, Loader=UnsafeLoader)
+    product_list = read_internal_config(yaml_test_s3_uploader_plain, Loader=UnsafeLoader)
     job = {"product_list": product_list, "input_mda": input_mda.copy()}
     _ = create_filenames_and_topics(job)
 

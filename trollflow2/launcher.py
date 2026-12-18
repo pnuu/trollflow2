@@ -22,10 +22,10 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>
 """The launcher module.
 
-This module turns a product list and a set of input files into jobs, and runs
-the configured workers on them. Listening to messages and starting a separate
-process for each of them is left to `pytroll-runner`, see
-`trollflow2.satpy_launcher`.
+This module reads a product list, turns it and a set of input files into a
+job, and runs the configured workers on it. Listening to messages, starting
+a separate process for each of them and publishing the produced files is
+left to `pytroll-runner`, which runs `satpy_cli` for each message.
 """
 
 import ast
@@ -36,7 +36,6 @@ import os
 import re
 import signal
 import traceback
-from collections import OrderedDict
 from contextlib import suppress
 from datetime import datetime
 from queue import Empty
@@ -45,13 +44,12 @@ from urllib.parse import urlsplit
 import yaml
 from yaml import SafeLoader, UnsafeLoader
 
-from trollflow2.dict_tools import (DEFAULT_FORMATS, gen_dict_extract,
-                                   plist_iter)
+from trollflow2.dict_tools import DEFAULT_FORMATS, plist_iter
 from trollflow2.plugins import AbortProcessing
 
 logger = logging.getLogger(__name__)
-DEFAULT_PRIORITY = 999
-VALID_MESSAGE_TYPES = ("file", "dataset", "collection")
+# The top-level items of a product list that are not settings of the products
+SECTIONS = ("area", "products", "workers", "dask_distributed", "crash_handlers")
 
 
 def tuple_constructor(loader, node):
@@ -71,48 +69,38 @@ yaml.add_constructor(u'!tuple', tuple_constructor, UnsafeLoader)
 yaml.add_implicit_resolver(u'!tuple', re.compile(tuple_regex), None, UnsafeLoader)
 
 
-def check_results(produced_files, start_time: datetime, exitcode: int):
+def check_results(produced_files, start_time: datetime):
     """Make sure the composites have been saved.
 
     Returns:
-        True if an error was detected, False otherwise.
+        The list of the files that were produced nominally, and whether an
+        error was detected.
     """
     end_time = datetime.now()
+    nominal_files = []
     error_detected = False
-    try:
-        qsize = produced_files.qsize()
-    except NotImplementedError:  # MacOS
-        qsize = None
     while True:
         try:
             saved_file = produced_files.get(block=False)
-            try:
-                error_detected = _check_file(saved_file)
-            except FileNotFoundError:
-                logger.error("Missing file: %s", saved_file)
-                error_detected = True
-            except NotImplementedError as err:
-                logger.error(err)
-                error_detected = True
-            if error_detected:
-                break
         except Empty:
             break
-    if exitcode != 0:
-        error_detected = True
-        if exitcode < 0:
-            logger.error('Process killed with signal %d', -exitcode)
+        try:
+            failed = _check_file(saved_file)
+        except FileNotFoundError:
+            logger.error("Missing file: %s", saved_file)
+            failed = True
+        except NotImplementedError as err:
+            logger.error(err)
+            failed = True
+        if failed:
+            error_detected = True
         else:
-            logger.critical('Process crashed with exit code %d', exitcode)
+            nominal_files.append(saved_file)
     if not error_detected:
         elapsed = end_time - start_time
-        if qsize is not None:
-            logger.info(f'All {qsize:d} files produced nominally in '
-                        f"{elapsed!s}", extra={"time": elapsed})
-        else:
-            logger.info(f'All files produced nominally in '
-                        f"{elapsed!s}", extra={"time": elapsed})
-    return error_detected
+        logger.info(f'All {len(nominal_files):d} files produced nominally in '
+                    f"{elapsed!s}", extra={"time": elapsed})
+    return nominal_files, error_detected
 
 
 def _check_file(saved_file):
@@ -132,66 +120,28 @@ def _check_local_file(saved_file):
     return False
 
 
-def get_area_priorities(product_list):
-    """Get processing priorities and names for areas."""
-    priorities = {}
-    plist = product_list['product_list']['areas']
-    for area in plist.keys():
-        prio = plist[area].get('priority', DEFAULT_PRIORITY)
-        if prio is None:
-            prio = DEFAULT_PRIORITY
-        if prio not in priorities:
-            priorities[prio] = [area]
-        else:
-            priorities[prio].append(area)
-
-    return priorities
-
-
-def message_to_jobs(msg, product_list):
-    """Convert a posttroll message *msg* to a list of jobs given a *product_list*."""
-    input_filenames = extract_filenames(msg.data)
-    input_mda = msg.data
-    return file_list_to_jobs(input_filenames, product_list, input_mda)
-
-
-def file_list_to_jobs(input_filenames, product_list, input_mda):
-    """Convert a file list to jobs."""
-    _give_every_product_its_own_formats(product_list['product_list'])
-    jobs = OrderedDict()
-    priorities = get_area_priorities(product_list)
-    # TODO: check the uri is accessible from the current host.
-    for prio, areas in priorities.items():
-        jobs[prio] = OrderedDict()
-        jobs[prio]['input_filenames'] = input_filenames.copy()
-        jobs[prio]['input_mda'] = input_mda.copy()
-        jobs[prio]['product_list'] = {}
-        for section in product_list:
-            if section == 'product_list':
-                if section not in jobs[prio]['product_list']:
-                    jobs[prio]['product_list'][section] = OrderedDict(product_list[section].copy())
-                    del jobs[prio]['product_list'][section]['areas']
-                    jobs[prio]['product_list'][section]['areas'] = OrderedDict()
-                for area in areas:
-                    jobs[prio]['product_list'][section]['areas'][area] = product_list[section]['areas'][area]
-            else:
-                jobs[prio]['product_list'][section] = product_list[section]
-    return jobs
+def create_job(input_filenames, config, input_mda, produced_files):
+    """Create the job the workers are run on."""
+    _give_every_product_its_own_formats(config['product_list'])
+    return {'input_filenames': list(input_filenames),
+            'input_mda': input_mda.copy(),
+            'product_list': config,
+            'produced_files': produced_files}
 
 
 def _give_every_product_its_own_formats(product_list):
     """Resolve the `formats` of every product into the product's own config.
 
     `save_datasets` records the name of each file it writes in the format
-    configuration it was handed, and `add_overviews` and `FilePublisher` read
-    that filename back on a later pass over the product list.  That only works
+    configuration it was handed, and `add_overviews` reads that filename back
+    on a later pass over the product list.  That only works
     if every product owns the format dictionaries it is iterated with:
 
     - a `formats` inherited from the area or from the product list root is a
       single object shared by all the products below it, so the products would
       overwrite each other's filenames, and
     - the implicit default in `plist_iter` is rebuilt on every pass, so the
-      filename would be dropped and the product silently never published.
+      filename would be dropped.
 
     Resolving them here, once, means `plist_iter` yields the same dictionaries
     on every later pass.
@@ -200,34 +150,6 @@ def _give_every_product_its_own_formats(product_list):
         if 'formats' not in prod_config:
             prod_config['formats'] = copy.deepcopy(
                 flat_config.get('formats', DEFAULT_FORMATS))
-
-
-def extract_filenames(mda):
-    """Extract the filenames from message metadata *mda*.
-
-    If the metadata contains a `filesystem` item, use fsspec to decode it.
-    """
-    filesystems = list(gen_dict_extract(mda, 'filesystem'))
-    if filesystems:
-        filenames = [filename for filename in gen_dict_extract(mda, 'path')]
-        if not filenames:
-            filenames = [filename for filename in gen_dict_extract(mda, 'uid')]
-        to_open = _create_fs_files(filenames, filesystems)
-    else:
-        to_open = [uri for uri in gen_dict_extract(mda, 'uri')]
-
-    return to_open
-
-
-def _create_fs_files(filenames, filesystems):
-    """Create FSFile instances when filesystem is provided."""
-    import json
-
-    from fsspec.spec import AbstractFileSystem
-    from satpy.readers import FSFile
-    fsfiles = [FSFile(filename, AbstractFileSystem.from_json(json.dumps(filesystem)))
-               for filename, filesystem in zip(filenames, filesystems)]
-    return fsfiles
 
 
 def expand(yml):
@@ -275,8 +197,8 @@ def process_files(input_filenames, input_mda, prod_list, produced_files):
     client = get_dask_distributed_client(config)
     try:
         config = expand(config)
-        jobs = file_list_to_jobs(input_filenames, config, input_mda)
-        process_jobs(config["workers"], jobs, produced_files)
+        job = create_job(input_filenames, config, input_mda, produced_files)
+        process_job(config["workers"], job)
     except Exception:
         logger.exception("Process crashed")
         if "crash_handlers" in config:
@@ -286,7 +208,7 @@ def process_files(input_filenames, input_mda, prod_list, produced_files):
         raise
     finally:
         # Remove config and run garbage collection so all remaining
-        # references e.g. to FilePublisher should be removed
+        # references to the workers are removed
         logger.debug('Cleaning up')
         for wrk in config.get("workers", []):
             try:
@@ -299,37 +221,33 @@ def process_files(input_filenames, input_mda, prod_list, produced_files):
         gc.collect()
 
 
-def process_jobs(workers, jobs, produced_files):
-    """Process the jobs."""
-    for prio in sorted(jobs.keys()):
-        job = jobs[prio]
-        job['processing_priority'] = prio
-        job['produced_files'] = produced_files
-        try:
-            for wrk in workers:
-                cwrk = wrk.copy()
-                try:
-                    if "timeout" in cwrk:
-                        def _timeout_handler(signum, frame, wrk=wrk):
-                            raise TimeoutError(
-                                f"Timeout for {wrk['fun']!s} expired "
-                                f"after {wrk['timeout']:.1f} seconds, "
-                                "giving up")
+def process_job(workers, job):
+    """Run the *workers* on the *job*, in order."""
+    try:
+        for wrk in workers:
+            cwrk = wrk.copy()
+            try:
+                if "timeout" in cwrk:
+                    def _timeout_handler(signum, frame, wrk=wrk):
+                        raise TimeoutError(
+                            f"Timeout for {wrk['fun']!s} expired "
+                            f"after {wrk['timeout']:.1f} seconds, "
+                            "giving up")
 
-                        signal.signal(signal.SIGALRM, _timeout_handler)
-                        # using setitimer because it accepts floats,
-                        # unlike signal.alarm
-                        signal.setitimer(signal.ITIMER_REAL,
-                                         cwrk.pop("timeout"))
-                    cwrk.pop('fun')(job, **cwrk)
-                finally:
-                    # Cancel the alarm after each worker, even if the
-                    # worker raised. The timeout key was already popped
-                    # from the copy above, so check the original dict.
-                    if "timeout" in wrk:
-                        signal.setitimer(signal.ITIMER_REAL, 0)
-        except AbortProcessing as err:
-            logger.warning(str(err))
+                    signal.signal(signal.SIGALRM, _timeout_handler)
+                    # using setitimer because it accepts floats,
+                    # unlike signal.alarm
+                    signal.setitimer(signal.ITIMER_REAL,
+                                     cwrk.pop("timeout"))
+                cwrk.pop('fun')(job, **cwrk)
+            finally:
+                # Cancel the alarm after each worker, even if the
+                # worker raised. The timeout key was already popped
+                # from the copy above, so check the original dict.
+                if "timeout" in wrk:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+    except AbortProcessing as err:
+        logger.warning(str(err))
 
 
 def read_config(fname=None, raw_string=None, Loader=SafeLoader):
@@ -348,38 +266,56 @@ def read_config(fname=None, raw_string=None, Loader=SafeLoader):
         # Either open() or yaml.load() failed
         logger.exception("Process crashed, check YAML file.")
         raise
-    return _name_the_null_area(config)
+    return to_internal_config(config)
 
 
-def _name_the_null_area(config):
-    """Rename an area configured as YAML null to the string ``"None"``.
+def to_internal_config(config):
+    """Convert a product list to the structure the workers work on.
 
-    The nameless area is how a product list asks for the data to be saved in
-    satellite projection.  It can be spelled ``null:``, ``~:``, ``Null:`` or
-    ``NULL:``, all of which YAML parses to `None`, but the rest of trollflow2
-    identifies areas by their name as a string: `resample` compares against
-    ``"None"``, `get_config_value` builds dpath lookups such as
-    ``/product_list/areas/None``, and the name is composed into filenames and
-    published messages.  Normalise the key once, here.
+    A product list configures the products of a single area::
+
+        area: euron1
+        reader: avhrr_l1b_aapp
+        fname_pattern: "{start_time:%Y%m%d_%H%M}_{platform_name}_{product}.{format}"
+        products:
+          overview:
+            formats:
+              - format: tif
+                writer: geotiff
+        workers:
+          - fun: !!python/name:trollflow2.plugins.create_scene
+
+    The area is saved in satellite projection when it is `null`. Every
+    top-level item other than those in `SECTIONS` is a setting shared by all
+    the products, which can be overridden per product and per format.
+
+    The workers look the settings up from the hierarchy ``product_list`` →
+    ``areas`` → area → ``products`` → product → ``formats``, so the product
+    list is converted to that, with the shared settings on the
+    ``product_list`` level. The nameless area, which YAML parses to `None`,
+    is named ``"None"``, as the workers identify the areas by their name as
+    a string.
     """
-    try:
-        areas = config['product_list']['areas']
-    except (KeyError, TypeError):
-        return config
-    if None not in areas:
-        return config
-    if 'None' in areas:
+    if not isinstance(config, dict):
+        raise ValueError("The product list is not a mapping.")
+    if "product_list" in config:
         raise ValueError(
-            "The product list has both an unnamed (null) area and an area "
-            "named 'None'. Trollflow2 cannot tell them apart, rename one "
-            "of them.")
-    # Rebuilt rather than popped and re-added, so that the areas keep the
-    # order they were configured in.
-    renamed = {('None' if area is None else area): area_config
-               for area, area_config in areas.items()}
-    areas.clear()
-    areas.update(renamed)
-    return config
+            "The product list is in the old format, with several areas under "
+            "'product_list'. Configure each area in a product list of its own, "
+            "see the documentation on migrating product lists.")
+    missing = [section for section in ("area", "products", "workers") if section not in config]
+    if missing:
+        raise ValueError(f"The product list is missing {', '.join(missing)}.")
+    area = config["area"]
+    if isinstance(area, (list, tuple, dict)):
+        raise ValueError(f"A product list configures exactly one area, got {area!r}.")
+    settings = {key: value for key, value in config.items() if key not in SECTIONS}
+    settings["areas"] = {str(area): {"products": config["products"]}}
+    internal = {"product_list": settings, "workers": config["workers"]}
+    for section in ("dask_distributed", "crash_handlers"):
+        if section in config:
+            internal[section] = config[section]
+    return internal
 
 
 def sendmail(config, trace):

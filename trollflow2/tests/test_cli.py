@@ -8,52 +8,43 @@ from unittest import mock
 import pytest
 from trollsift import compose
 
-from trollflow2.cli import (cli, decode_message_data,
-                            encode_message_data, parse_args)
+from trollflow2.cli import WRITTEN_FILE_PREFIX, cli, parse_args
 from trollflow2.tests.test_launcher import pnuus_log_config
 
 yaml_test_noop = """
-product_list:
-  output_dir: &output_dir
-    /mnt/output/
-  publish_topic: /MSG_0deg/L3
-  reader: seviri_l1b_hrit
-  fname_pattern:
-    "{start_time:%Y%m%d_%H%M}_{platform_name}_{areaname}_{productname}.{format}"
-  formats:
-    - format: tif
-      writer: geotiff
-  areas:
-      euro4:
-        areaname: euro4
-        products:
-          overview:
-            productname: overview
-          airmass:
-            productname: airmass
-          natural_color:
-            productname: natural_color
-          night_fog:
-            productname: night_fog
+area: euro4
+areaname: euro4
+output_dir: /mnt/output/
+reader: seviri_l1b_hrit
+fname_pattern:
+  "{start_time:%Y%m%d_%H%M}_{platform_name}_{areaname}_{productname}.{format}"
+formats:
+  - format: tif
+    writer: geotiff
+products:
+  overview:
+    productname: overview
+  airmass:
+    productname: airmass
+  natural_color:
+    productname: natural_color
+  night_fog:
+    productname: night_fog
 
 workers: []
 """
 
 yaml_test_load_save = """
-product_list:
-  output_dir: &output_dir
-    {output_dir}
-  publish_topic: /MSG_0deg/L3
-  reader: satpy_cf_nc
-  fname_pattern:
-    "{file_pattern}"
-  formats:
-    - format: tif
-      writer: geotiff
-  areas:
-      null:
-        products:
-          chanel_5: {{}}
+area: null
+output_dir: {output_dir}
+reader: satpy_cf_nc
+fname_pattern:
+  "{file_pattern}"
+formats:
+  - format: tif
+    writer: geotiff
+products:
+  chanel_5: {{}}
 
 workers:
   - fun: !!python/name:trollflow2.plugins.create_scene
@@ -198,35 +189,28 @@ def datetime_encoder(obj):
         raise TypeError(repr(obj) + " is not JSON serializable")
 
 
-def test_message_data_round_trip():
-    """Test that message data survives encoding, as a single command line argument."""
-    mda = {"platform_name": "sat1", "start_time": datetime(2022, 2, 2, 11, 22),
-           "dataset": [{"uri": "/data/file 1", "uid": "file 1"}], "orbit_number": 12345}
-    encoded = encode_message_data(mda)
-    assert not any(char.isspace() or char in "{}" for char in encoded)
-    assert decode_message_data(encoded) == mda
+def test_arg_parsing_mda_items():
+    """Test parsing metadata items given as KEY=VALUE."""
+    res = parse_args(["-p", "pl.yaml", "--mda", "orbit_number=12345", "--mda", "start_time=20220202T112200",
+                      "--mda", "platform_name=NOAA-20", "--mda", 'pass="20"', "--mda", "area=a=b", "file1"])
+    assert dict(res.mda) == {"orbit_number": 12345, "start_time": datetime(2022, 2, 2, 11, 22),
+                             "platform_name": "NOAA-20", "pass": "20", "area": "a=b"}
 
 
-def test_cli_uses_files_and_metadata_from_message_data(product_list_filename):
-    """Test that the files and the metadata are taken from the message data, ignoring the files given."""
-    mda = {"platform_name": "sat1", "start_time": datetime(2022, 2, 2, 11, 22),
-           "dataset": [{"uri": "/data/file1"}, {"uri": "/data/file2"}]}
+@pytest.mark.parametrize("item", ["orbit_number", "=12345"])
+def test_arg_parsing_bad_mda_items(item):
+    """Test that metadata items without a key or a value are refused."""
+    with pytest.raises(SystemExit):
+        parse_args(["-p", "pl.yaml", "--mda", item, "file1"])
+
+
+def test_cli_mda_items_override_metadata(product_list_filename):
+    """Test that the metadata items override the JSON metadata."""
     with mock.patch("trollflow2.cli.process_files") as process_files:
-        cli(["-p", product_list_filename, "--message-data", encode_message_data(mda), "/data/ignored"])
-    process_files.assert_called_once_with(["/data/file1", "/data/file2"], mda, product_list_filename, mock.ANY)
-
-
-def test_cli_creates_fsspec_files_from_message_data(product_list_filename):
-    """Test that the input files are opened with fsspec when the message data has a filesystem."""
-    filesystem = {"cls": "fsspec.implementations.local.LocalFileSystem", "protocol": "file", "args": []}
-    mda = {"dataset": [{"uri": "file:///data/file1", "uid": "file1", "path": "/data/file1",
-                        "filesystem": filesystem}]}
-    with mock.patch("trollflow2.cli.process_files") as process_files:
-        cli(["-p", product_list_filename, "--message-data", encode_message_data(mda)])
-    files = process_files.call_args[0][0]
-    assert len(files) == 1
-    assert not isinstance(files[0], str)
-    assert os.fspath(files[0]) == "/data/file1"
+        cli(["-p", product_list_filename, "-m", json.dumps({"platform_name": "sat1", "orbit_number": 1}),
+             "--mda", "orbit_number=2", "file1"])
+    process_files.assert_called_once_with(["file1"], {"platform_name": "sat1", "orbit_number": 2},
+                                          product_list_filename, mock.ANY)
 
 
 @pytest.mark.parametrize(("contents", "exit_code"), [("zucchini", 0), ("", 1), (None, 1)])
@@ -243,6 +227,22 @@ def test_cli_exit_code_tells_if_files_were_produced_nominally(tmp_path, product_
         assert cli(["-p", product_list_filename, "file1"]) == exit_code
 
 
+def test_cli_prints_the_files_produced_nominally(tmp_path, product_list_filename, capsys):
+    """Test that the files produced nominally are printed, for pytroll-runner to find them."""
+    good_file = tmp_path / "good.tif"
+    good_file.write_text("zucchini")
+    empty_file = tmp_path / "empty.tif"
+    empty_file.write_text("")
+
+    def fake_process_files(files, mda, product_list, produced_files):
+        produced_files.put(os.fspath(good_file))
+        produced_files.put(os.fspath(empty_file))
+
+    with mock.patch("trollflow2.cli.process_files", new=fake_process_files):
+        assert cli(["-p", product_list_filename, "file1"]) == 1
+    assert capsys.readouterr().out.splitlines() == [WRITTEN_FILE_PREFIX + os.fspath(good_file)]
+
+
 def test_cli_dumps_tracebacks_on_sigusr1(product_list_filename):
     """Test that the tracebacks are dumped when receiving SIGUSR1."""
     import signal
@@ -250,3 +250,52 @@ def test_cli_dumps_tracebacks_on_sigusr1(product_list_filename):
           mock.patch("trollflow2.cli.faulthandler.register") as register):
         cli(["-p", product_list_filename, "file1"])
     register.assert_called_once_with(signal.SIGUSR1, all_threads=True)
+
+
+def test_pytroll_runner_publishes_the_produced_files(tmp_path):
+    """Test running satpy_cli with pytroll-runner, which publishes the files satpy_cli reports."""
+    import sys
+
+    from posttroll.message import Message
+    from posttroll.testing import patched_publisher
+    from pytroll_runner import run_and_publish
+
+    start_time = datetime(2022, 2, 2, 11, 22)
+    attrs = dict(start_time=start_time, platform_name="sat1", sensor="nose", end_time=datetime(2022, 2, 2, 11, 23))
+    data_filename = create_cf_data_file(attrs, tmp_path)
+    output_file_pattern = "{start_time:%Y%m%d_%H%M}_{platform_name}_{orbit_number:05d}_{product}.{format}"
+    product_list_filename = tmp_path / "product_list.yaml"
+    product_list_filename.write_text(yaml_test_load_save.format(file_pattern=output_file_pattern,
+                                                                output_dir=tmp_path))
+    runner_config = tmp_path / "runner.yaml"
+    runner_config.write_text(f"""
+script:
+  command: {sys.executable} -m trollflow2.cli -p {product_list_filename} --mda orbit_number={{orbit_number}}
+subscriber_config: {{}}
+publisher_config:
+  output_files_log_regex: "{WRITTEN_FILE_PREFIX}(.*)"
+  topic: /image/satproj
+  static_metadata:
+    area: satproj
+  publisher_settings:
+    nameservers: false
+    port: 40000
+""")
+    # No platform name in the message, it's taken from the data
+    msg = Message("/segment", "file", {"uri": data_filename, "uid": os.path.basename(data_filename),
+                                       "orbit_number": 123})
+    message_file = tmp_path / "messages.txt"
+    message_file.write_text(str(msg) + "\n")
+
+    with patched_publisher() as published:
+        run_and_publish(runner_config, os.fspath(message_file))
+
+    expected_filename = os.fspath(tmp_path / "20220202_1122_sat1_00123_chanel_5.tif")
+    assert os.path.exists(expected_filename)
+    assert len(published) == 1
+    published_msg = Message(rawstr=published[0])
+    assert published_msg.subject == "/image/satproj"
+    assert published_msg.type == "file"
+    assert published_msg.data["uri"] == expected_filename
+    assert published_msg.data["orbit_number"] == 123
+    assert published_msg.data["area"] == "satproj"

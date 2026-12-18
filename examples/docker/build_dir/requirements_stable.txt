@@ -1,5 +1,6 @@
 posttroll
 pytroll-schedule
 pytroll-collectors
+pytroll-runner
 trollmoves
 trollflow2

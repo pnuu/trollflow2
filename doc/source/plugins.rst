@@ -18,9 +18,6 @@ on other platforms.  The ``timeout`` property is configured in the list
 of workers alongside the ``fun`` property; see the example configuration
 file ``examples/pl.yaml`` in the trollflow2 source tree.
 
-An example of such a callable class used in trollflow2 is the
-``FilePublisher`` plugin.
-
 Most of the configuration are done within the product list.  The
 notable exception are the initialization options for the class-based
 plugins.
@@ -47,6 +44,14 @@ If not given, environment variable ``$PPP_CONFIG_DIR`` is used.  For newer
 Satpy versions, users must set the ``$SATPY_CONFIG_PATH`` environment variable.
 
 This plugin needs to be defined before data are accessed in any way.
+
+The input metadata, used for example in the file names, is given to
+``satpy_cli`` with the ``--mda KEY=VALUE`` and ``-m`` options, see
+:doc:`launcher`.  This plugin adds ``start_time``, ``end_time`` and
+``sensor`` from the scene to it, unless they are already given.
+``load_composites`` likewise adds ``platform_name`` from the loaded data.
+Plugins run before the composites are loaded, such as ``covers`` and
+``check_sunlight_coverage``, need ``platform_name`` to be given.
 
 Dataset/composite loading
 *************************
@@ -169,22 +174,9 @@ necessary until a `bug in XArray NetCDF4
 Messaging for saved datasets
 ****************************
 
-If there are further software that need to receive Posttroll messages
-of the saved datasets, ``FilePublisher`` can be used.  This is typically
-the last plugin in the chain, right after ``save_datasets``.
-
-The available options, with the default values, are:
-
- - ``port: 0`` - publish messages in this port.  By default a random
-   port is selected.
- - ``nameservers: null`` - a list of nameservers to connect to.  Defining
-   any nameserver turns multicast messaging off.  Default to the
-   nameserver on localhost and use multicast.  The nameserver can be
-   completely switched of by defining it as ``false`` and giving a valid
-   ``port`` number.
-
-These options are given in the list of workers as a dictionary
-argument to the ``FilePublisher`` class.
+Trollflow2 doesn't publish messages itself.  ``satpy_cli`` prints a
+``Written output file : <filename>`` line for every file produced
+nominally, and ``pytroll-runner`` publishes them, see :doc:`launcher`.
 
 Auxiliary plugins
 +++++++++++++++++
@@ -236,8 +228,7 @@ Add overview (multi-scale embedded) images in a TIFF file with
 
  - ``overviews: [ 4, 8 16, 32, 128, 256]``
 
-This plugins should be used after ``save_datasets`` and before
-``FilePublisher`` plugins.
+This plugins should be used after the ``save_datasets`` plugin.
 
 Sun zenith angle check
 **********************
@@ -266,7 +257,7 @@ are loaded.
 
 Options:
  - ``coverage_by_collection_area: False`` - If ``True``, the
-   ``'collection_area_id'`` in the incoming message needs to match the
+   ``'collection_area_id'`` in the input metadata needs to match the
    name of the target area.  This setting might come from the geographic
    gatherer in pytroll-collectors.
  - ``min_coverage: 0`` - Minimum required coverage.  If coverage is less
@@ -278,10 +269,10 @@ Metadata checks
 ***************
 
 The ``check_metadata`` plugin can be used to check that for example the
-sensor name, platform name, or any item in the incoming message
+sensor name, platform name, or any item in the input metadata
 matches with the configuration.  If the metadata item name is defined
 in the config, but the value is not listed, the whole scene is
-discarded.  If the configured item isn't in the input message
+discarded.  If the configured item isn't in the input
 metadata, a warning is printed and the processing continues.  The best
 place for this plugin is before any data handling is done.
 
@@ -300,7 +291,7 @@ Metadata aliasing
 *****************
 
 The ``metadata_alias`` plugin can be used to replace any metadata value
-in the incoming message with an alias.  This might be required if
+in the input metadata with an alias.  This might be required if
 e.g. platform name or sensor name is not the one supported by Satpy
 (``'AVHRR/3'`` vs. ``'avhrr-3'``).
 

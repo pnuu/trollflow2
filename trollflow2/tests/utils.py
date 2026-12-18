@@ -91,3 +91,23 @@ def create_filenames_and_topics(job):
         topics.append(compose(topic_pattern, fmat))
 
     return topics
+
+
+def read_internal_config(raw_string, Loader):
+    """Read a product list given in the internal structure the plugins work on.
+
+    The internal structure can have several areas, so the plugins are tested
+    with them, even though a product list configures only one area.  Like
+    `trollflow2.launcher.to_internal_config`, the nameless area is named
+    ``"None"``.
+    """
+    import yaml
+
+    # Registers the `!tuple` YAML tag used for products saved together
+    import trollflow2.launcher  # noqa: F401
+
+    config = yaml.load(raw_string, Loader=Loader)
+    areas = config.get("product_list", {}).get("areas", {})
+    if None in areas:
+        areas["None"] = areas.pop(None)
+    return config

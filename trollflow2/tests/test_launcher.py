@@ -27,10 +27,8 @@ import logging
 import os
 import queue
 import time
-from contextlib import contextmanager
 
 import pytest
-import yaml
 from yaml import YAMLError
 
 try:
@@ -43,80 +41,26 @@ from unittest import mock
 from trollflow2.launcher import process_files
 from trollflow2.tests.utils import TestCase
 
-yaml_test1 = """
-product_list:
-  something: foo
-  min_coverage: 5.0
-  subscribe_topics:
-    - /topic1
-    - /topic2
-  areas:
-      euron1:
-        areaname: euron1
-        min_coverage: 20.0
-        priority: 1
-        products:
-          ctth:
-            productname: cloud_top_height
-            output_dir: /tmp/satdmz/pps/www/latest_2018/
-            formats:
-              - format: png
-                writer: simple_image
-              - format: jpg
-                writer: simple_image
-                fill_value: 0
-            fname_pattern: "{platform_name:s}_{start_time:%Y%m%d_%H%M}_{areaname:s}_ctth.{format}"
-
-      germ:
-        areaname: germ
-        fname_pattern: "{start_time:%Y%m%d_%H%M}_{areaname:s}_{productname}.{format}"
-        products:
-          cloudtype:
-            productname: cloudtype
-            output_dir: /tmp/satdmz/pps/www/latest_2018/
-            formats:
-              - format: png
-                writer: simple_image
-
-      omerc_bb:
-        areaname: omerc_bb
-        output_dir: /tmp
-        products:
-          ct:
-            productname: ct
-            formats:
-              - format: nc
-                writer: cf
-          cloud_top_height:
-            productname: cloud_top_height
-            formats:
-              - format: tif
-                writer: geotiff
-"""
-
 yaml_test_minimal = """
-product_list:
-  output_dir: &output_dir
-    /mnt/output/
-  publish_topic: /MSG_0deg/L3
-  reader: seviri_l1b_hrit
-  fname_pattern:
-    "{start_time:%Y%m%d_%H%M}_{platform_name}_{areaname}_{productname}.{format}"
-  formats:
-    - format: tif
-      writer: geotiff
-  areas:
-      euro4:
-        areaname: euro4
-        products:
-          overview:
-            productname: overview
-          airmass:
-            productname: airmass
-          natural_color:
-            productname: natural_color
-          night_fog:
-            productname: night_fog
+area: euro4
+areaname: euro4
+output_dir: &output_dir
+  /mnt/output/
+reader: seviri_l1b_hrit
+fname_pattern:
+  "{start_time:%Y%m%d_%H%M}_{platform_name}_{areaname}_{productname}.{format}"
+formats:
+  - format: tif
+    writer: geotiff
+products:
+  overview:
+    productname: overview
+  airmass:
+    productname: airmass
+  natural_color:
+    productname: natural_color
+  night_fog:
+    productname: night_fog
 
 workers:
   - fun: !!python/name:trollflow2.plugins.create_scene
@@ -127,322 +71,105 @@ workers:
 
 
 yaml_test_no_formats = """
-product_list:
-  output_dir: /mnt/output/
-  publish_topic: /MSG_0deg/L3
-  reader: seviri_l1b_hrit
-  fname_pattern: "{productname}.{format}"
-  areas:
-      euro4:
-        areaname: euro4
-        products:
-          overview:
-            productname: overview
-          airmass:
-            productname: airmass
-"""
-
-yaml_test_area_formats = """
-product_list:
-  output_dir: /mnt/output/
-  publish_topic: /MSG_0deg/L3
-  reader: seviri_l1b_hrit
-  fname_pattern: "{productname}.{format}"
-  areas:
-      euro4:
-        areaname: euro4
-        formats:
-          - format: png
-            writer: simple_image
-        products:
-          overview:
-            productname: overview
-          airmass:
-            productname: airmass
+area: euro4
+output_dir: /mnt/output/
+reader: seviri_l1b_hrit
+fname_pattern: "{productname}.{format}"
+products:
+  overview:
+    productname: overview
+  airmass:
+    productname: airmass
+workers: []
 """
 
 
-class TestGetAreaPriorities:
-    """Test case for area priorities."""
-
-    def test_get_area_priorities(self):
-        """Test getting the area priorities."""
-        from trollflow2.launcher import get_area_priorities
-        prodlist = yaml.safe_load(yaml_test1)
-
-        priorities = get_area_priorities(prodlist)
-        assert 1 in priorities
-        assert isinstance(priorities[1], list)
-        assert "euron1" in priorities[1]
-        assert 999 in priorities
-        assert isinstance(priorities[999], list)
-        assert "omerc_bb" in priorities[999]
-        assert "germ" in priorities[999]
+def _read_test_config(raw_string):
+    from trollflow2.launcher import read_config
+    return read_config(raw_string=raw_string, Loader=UnsafeLoader)
 
 
-class TestMessageToJobs:
-    """Test case for converting a message to jobs."""
+class TestCreateJob:
+    """Test case for creating the job."""
 
-    def test_message_to_jobs(self):
-        """Test converting message to jobs."""
-        from trollflow2.launcher import message_to_jobs
-        prodlist = yaml.safe_load(yaml_test1)
-        msg = mock.MagicMock()
-        msg.data = {"uri": "foo"}
+    def test_create_job(self):
+        """Test creating the job."""
+        from trollflow2.launcher import create_job
+        config = _read_test_config(yaml_test_minimal)
+        mda = {"platform_name": "sat1"}
+        produced_files = queue.Queue()
 
-        jobs = message_to_jobs(msg, prodlist)
-        assert set(jobs.keys()) == {1, 999}
-        for i in jobs.keys():
-            assert set(jobs[i].keys()) == {"input_filenames", "input_mda", "product_list"}
-            assert jobs[i]["input_filenames"] == ["foo"]
-            assert jobs[i]["input_mda"] == msg.data
-            assert set(jobs[i]["product_list"].keys()) == {"product_list"}
-        assert set(jobs[1]["product_list"]["product_list"]["areas"].keys()) == set(["euron1"])
-        assert set(jobs[999]["product_list"]["product_list"]["areas"].keys()) == set(["germ", "omerc_bb"])
+        job = create_job(("foo", "bar"), config, mda, produced_files)
 
-        prodlist["product_list"]["areas"]["germ"]["priority"] = None
-        jobs = message_to_jobs(msg, prodlist)
-        assert"germ" in jobs[999]["product_list"]["product_list"]["areas"]
+        assert job == {"input_filenames": ["foo", "bar"], "input_mda": mda,
+                       "product_list": config, "produced_files": produced_files}
+        assert job["input_mda"] is not mda
+        assert job["product_list"] is config
 
-    def test_message_to_jobs_minimal(self):
-        """Test converting a message to minimal jobs."""
-        from trollflow2.launcher import message_to_jobs
-        prodlist = yaml.load(yaml_test_minimal, Loader=UnsafeLoader)  # noqa
-        msg = mock.MagicMock()
-        msg.data = {"uri": "foo"}
-        jobs = message_to_jobs(msg, prodlist)
+    def test_create_job_gives_every_product_its_own_formats(self):
+        """Test that products inheriting `formats` from the root each get their own copy."""
+        from trollflow2.launcher import create_job
+        config = _read_test_config(yaml_test_minimal)
 
-        expected = dict([("euro4",
-                          {"areaname": "euro4",
-                           "products": {"airmass": {"formats": [{"format": "tif",
-                                                                 "writer": "geotiff"}],
-                                                    "productname": "airmass"},
-                                        "natural_color": {"formats": [{"format": "tif",
-                                                                       "writer": "geotiff"}],
-                                                          "productname": "natural_color"},
-                                        "night_fog": {"formats": [{"format": "tif",
-                                                                   "writer": "geotiff"}],
-                                                      "productname": "night_fog"},
-                                        "overview": {"formats": [{"format": "tif",
-                                                                  "writer": "geotiff"}],
-                                                     "productname": "overview"}}})])
-        assert jobs[999]["product_list"]["product_list"]["areas"] == expected
-        assert "output_dir" in jobs[999]["product_list"]["product_list"]
-        # Test that the formats are not the same object
-        prods = jobs[999]["product_list"]["product_list"]["areas"]["euro4"]["products"]
+        job = create_job(["foo"], config, {}, queue.Queue())
+
+        prods = job["product_list"]["product_list"]["areas"]["euro4"]["products"]
+        for prod in prods.values():
+            assert prod["formats"] == [{"format": "tif", "writer": "geotiff"}]
         assert prods["overview"]["formats"][0] is not prods["natural_color"]["formats"][0]
         prods["overview"]["formats"][0]["foo"] = "bar"
         assert "foo" not in prods["natural_color"]["formats"][0]
 
-    def test_message_to_jobs_default_formats(self):
+    def test_create_job_default_formats(self):
         """Test that products configuring no formats at all get the default one."""
         from trollflow2.dict_tools import DEFAULT_FORMATS
-        from trollflow2.launcher import message_to_jobs
-        prodlist = yaml.safe_load(yaml_test_no_formats)
-        msg = mock.MagicMock()
-        msg.data = {"uri": "foo"}
+        from trollflow2.launcher import create_job
+        config = _read_test_config(yaml_test_no_formats)
 
-        jobs = message_to_jobs(msg, prodlist)
+        job = create_job(["foo"], config, {}, queue.Queue())
 
-        prods = jobs[999]["product_list"]["product_list"]["areas"]["euro4"]["products"]
+        prods = job["product_list"]["product_list"]["areas"]["euro4"]["products"]
         assert prods["overview"]["formats"] == DEFAULT_FORMATS
         assert prods["airmass"]["formats"] == DEFAULT_FORMATS
         # each product owns its copy, and none of them is DEFAULT_FORMATS itself
         assert prods["overview"]["formats"][0] is not prods["airmass"]["formats"][0]
         assert prods["overview"]["formats"][0] is not DEFAULT_FORMATS[0]
 
-    def test_message_to_jobs_area_formats_are_not_shared(self):
-        """Test that products inheriting `formats` from their area each get a copy."""
-        from trollflow2.launcher import message_to_jobs
-        prodlist = yaml.safe_load(yaml_test_area_formats)
-        msg = mock.MagicMock()
-        msg.data = {"uri": "foo"}
+    def test_create_job_product_formats_win_over_root(self):
+        """Test that a product's `formats` overrides the one at the root."""
+        from trollflow2.launcher import create_job
+        config = _read_test_config(yaml_test_minimal)
+        products = config["product_list"]["areas"]["euro4"]["products"]
+        products["overview"]["formats"] = [{"format": "png", "writer": "simple_image"}]
 
-        jobs = message_to_jobs(msg, prodlist)
+        job = create_job(["foo"], config, {}, queue.Queue())
 
-        prods = jobs[999]["product_list"]["product_list"]["areas"]["euro4"]["products"]
+        prods = job["product_list"]["product_list"]["areas"]["euro4"]["products"]
         assert prods["overview"]["formats"] == [{"format": "png", "writer": "simple_image"}]
-        assert prods["overview"]["formats"][0] is not prods["airmass"]["formats"][0]
-
-    def test_message_to_jobs_area_formats_win_over_root(self):
-        """Test that an area's `formats` overrides the one at the product list root."""
-        from trollflow2.launcher import message_to_jobs
-        prodlist = yaml.safe_load(yaml_test_area_formats)
-        prodlist["product_list"]["formats"] = [{"format": "tif", "writer": "geotiff"}]
-        msg = mock.MagicMock()
-        msg.data = {"uri": "foo"}
-
-        jobs = message_to_jobs(msg, prodlist)
-
-        prods = jobs[999]["product_list"]["product_list"]["areas"]["euro4"]["products"]
-        assert prods["overview"]["formats"] == [{"format": "png", "writer": "simple_image"}]
+        assert prods["airmass"]["formats"] == [{"format": "tif", "writer": "geotiff"}]
 
     def test_filename_survives_a_second_pass_over_the_product_list(self):
-        """Test that a filename stored while saving is still there when publishing.
+        """Test that a filename stored while saving is still there on a later pass.
 
         `save_datasets` stores the name of each written file in the format
-        config, and `FilePublisher` reads it back on a later pass.  Products
+        config, and `add_overviews` reads it back on a later pass.  Products
         without an explicit `formats` used to get a throwaway default on every
-        pass, so the filename was lost and they were never published.
+        pass, so the filename was lost.
         """
         from trollflow2.dict_tools import plist_iter
-        from trollflow2.launcher import message_to_jobs
-        prodlist = yaml.safe_load(yaml_test_no_formats)
-        msg = mock.MagicMock()
-        msg.data = {"uri": "foo"}
+        from trollflow2.launcher import create_job
+        config = _read_test_config(yaml_test_no_formats)
 
-        job = message_to_jobs(msg, prodlist)[999]
+        job = create_job(["foo"], config, {}, queue.Queue())
 
         # first pass, as save_datasets does
         for fmat, fmat_config in plist_iter(job["product_list"]["product_list"]):
             fmat_config["filename"] = f"/tmp/{fmat['product']}.{fmat['format']}"
-        # second pass, as FilePublisher does
-        published = [fmat["filename"] for fmat, _ in
-                     plist_iter(job["product_list"]["product_list"])]
+        # second pass, as add_overviews does
+        saved = [fmat["filename"] for fmat, _ in
+                 plist_iter(job["product_list"]["product_list"])]
 
-        assert sorted(published) == ["/tmp/airmass.tif", "/tmp/overview.tif"]
-
-
-    def test_message_to_jobs_with_real_fsspec(self, tmp_path):
-        """Test transforming a message containing file system specification, without mocking."""
-        import json
-
-        from trollflow2.launcher import message_to_jobs
-        innerpath = ("S3A_OL_2_WFR____20201210T080758_20201210T080936_20201210T103707"
-                     "_0097_066_078_1980_MAR_O_NR_002.SEN3/Oa01_reflectance.nc")
-        prefix = "somedir"
-        path = tmp_path / prefix / innerpath
-
-        path.parent.parent.mkdir()
-        path.parent.mkdir()
-        data = "very important data"
-        with path.open("w") as fp:
-          fp.write(data)
-        from zipfile import ZipFile
-        zfilename = tmp_path / ("S3A_OL_2_WFR____20201210T080758_20201210T080936_20201210T103707_"
-                                "0097_066_078_1980_MAR_O_NR_002.zip")
-
-        with ZipFile(zfilename, "w") as zf:
-            zf.write(path, arcname=prefix + "/" + innerpath)
-
-        fs = {"cls": "fsspec.implementations.zip:ZipFileSystem", "protocol": "zip", "args": [], "target_options": {},
-              "target_protocol": "file", "fo": str(zfilename)}
-        jsonfs = json.dumps(fs)
-        filename = str(path)  # noqa
-        msg_data = {"dataset": [{"filesystem": fs,
-                                 "uid": innerpath,
-                                 "uri": "zip://" + prefix + "/" + innerpath,  # noqa
-                                 "path": prefix + "/" + innerpath,
-                                 }]
-                    }
-
-        msg = mock.MagicMock()
-        msg.data = msg_data
-        prodlist = yaml.load(yaml_test_minimal, Loader=UnsafeLoader)  # noqa
-        jobs = message_to_jobs(msg, prodlist)
-        upath = jobs[999]["input_filenames"][0]
-        assert upath.open("r").read() == data
-        assert upath.fs.to_json() == jsonfs
-
-
-    def test_message_to_jobs_fsspec(self):
-        """Test transforming a message containing file system specification."""
-        with mock.patch.dict("sys.modules", {"fsspec": mock.MagicMock(),
-                                             "fsspec.spec": mock.MagicMock(),
-                                             "satpy": mock.MagicMock(),
-                                             "satpy.readers": mock.MagicMock(),
-                                             "satpy.resample": mock.MagicMock(),
-                                             "satpy.writers": mock.MagicMock(),
-                                             "satpy.dataset": mock.MagicMock(),
-                                             "satpy.version": mock.MagicMock()}):
-            import json
-
-            from fsspec.spec import AbstractFileSystem as abs_fs
-            from satpy.readers import FSFile as fsfile
-
-            from trollflow2.launcher import message_to_jobs
-
-            filename = "zip:///S3A_OL_2_WFR____20201210T080758_20201210T080936_20201210T103707_0097_066_078_1980_MAR_O_NR_002.SEN3/Oa01_reflectance.nc"  # noqa
-            fs = {"cls": "fsspec.implementations.zip.ZipFileSystem",
-                  "protocol": "abstract",
-                  "args": ["sentinel-s3-ol2wfr-zips/2020/12/10/S3A_OL_2_WFR____20201210T080758_20201210T080936_20201210T103707_0097_066_078_1980_MAR_O_NR_002.zip"],  # noqa
-                  "target_protocol": "s3",
-                  "target_options": {"anon": False,
-                                     "client_kwargs": {"endpoint_url": "https://my.dismi.se"}}}
-            msg_data = {"dataset": [{"filesystem": fs,
-                                     "uid": filename,
-                                     "uri": filename + "::s3:///sentinel-s3-ol2wfr-zips/2020/12/10/S3A_OL_2_WFR____20201210T080758_20201210T080936_20201210T103707_0097_066_078_1980_MAR_O_NR_002.zip",  # noqa
-                                     }]
-                        }
-
-            msg = mock.MagicMock()
-            msg.data = msg_data
-
-            prodlist = yaml.load(yaml_test_minimal, Loader=UnsafeLoader)  # noqa
-            jobs = message_to_jobs(msg, prodlist)
-            filesystemfile = jobs[999]["input_filenames"][0]
-
-            assert filesystemfile == fsfile.return_value
-            fsfile.assert_called_once_with(filename, abs_fs.from_json.return_value)
-            abs_fs.from_json.assert_called_once_with(json.dumps(fs))
-
-    def test_message_to_jobs_with_fsspec_uri_without_fs_info(self):
-        """Test transforming a message containing a url without fsspec specification."""
-        with mock.patch.dict("sys.modules", {"fsspec": mock.MagicMock(),
-                                             "fsspec.spec": mock.MagicMock(),
-                                             "satpy": mock.MagicMock(),
-                                             "satpy.readers": mock.MagicMock(),
-                                             "satpy.resample": mock.MagicMock(),
-                                             "satpy.writers": mock.MagicMock(),
-                                             "satpy.dataset": mock.MagicMock(),
-                                             "satpy.version": mock.MagicMock()}):
-            from trollflow2.launcher import message_to_jobs
-
-            filename = "/S3A_OL_2_WFR____20201210T080758_20201210T080936_20201210T103707_0097_066_078_1980_MAR_O_NR_002.SEN3/Oa01_reflectance.nc"  # noqa
-            uri = "simplecache::ssh://someserver.example.com" + filename
-
-            msg_data = {"dataset": [{"uid": filename,
-                                     "uri": uri,
-                                     }]
-                        }
-
-            msg = mock.MagicMock()
-            msg.data = msg_data
-
-            prodlist = yaml.load(yaml_test_minimal, Loader=UnsafeLoader)  # noqa
-            jobs = message_to_jobs(msg, prodlist)
-            extracted_filename = jobs[999]["input_filenames"][0]
-
-            assert extracted_filename == uri
-
-    def test_message_to_jobs_non_fsspec_uri(self):
-        """Test transforming a message containing a url without fsspec specification."""
-        with mock.patch.dict("sys.modules", {"fsspec": mock.MagicMock(),
-                                             "fsspec.spec": mock.MagicMock(),
-                                             "satpy": mock.MagicMock(),
-                                             "satpy.readers": mock.MagicMock(),
-                                             "satpy.resample": mock.MagicMock(),
-                                             "satpy.writers": mock.MagicMock(),
-                                             "satpy.dataset": mock.MagicMock(),
-                                             "satpy.version": mock.MagicMock()}):
-            from trollflow2.launcher import message_to_jobs
-
-            filename = "/S3A_OL_2_WFR____20201210T080758_20201210T080936_20201210T103707_0097_066_078_1980_MAR_O_NR_002.SEN3/Oa01_reflectance.nc"  # noqa
-            uri = "ssh://someserver.example.com" + filename
-
-            msg_data = {"dataset": [{"uid": filename,
-                                     "uri": uri
-                                     }]
-                        }
-
-            msg = mock.MagicMock()
-            msg.data = msg_data
-
-            prodlist = yaml.load(yaml_test_minimal, Loader=UnsafeLoader)  # noqa
-            jobs = message_to_jobs(msg, prodlist)
-            extracted_filename = jobs[999]["input_filenames"][0]
-
-            assert extracted_filename == uri
+        assert sorted(saved) == ["/tmp/airmass.tif", "/tmp/overview.tif"]
 
 
 pnuus_log_config = """
@@ -479,77 +206,115 @@ class TestExpand(TestCase):
 class TestReadConfig:
     """Test reading the product list."""
 
+    def test_product_list_is_converted_to_the_internal_structure(self):
+        """Test that the shared settings, the area and the products end up where the workers look for them."""
+        from trollflow2.launcher import read_config
+        config = read_config(raw_string="""
+area: euron1
+reader: avhrr_l1b_aapp
+output_dir: /data/out
+products:
+  overview:
+    productname: overview_in_fname
+workers:
+  - fun: foo
+dask_distributed:
+  class: bar
+crash_handlers:
+  config: {}
+  handlers: []
+""")
+        assert config == {
+            "product_list": {"reader": "avhrr_l1b_aapp", "output_dir": "/data/out",
+                             "areas": {"euron1": {"products": {"overview": {"productname": "overview_in_fname"}}}}},
+            "workers": [{"fun": "foo"}],
+            "dask_distributed": {"class": "bar"},
+            "crash_handlers": {"config": {}, "handlers": []}}
+
+    def test_settings_are_inherited_by_the_products(self):
+        """Test that the settings at the root are found for the products, and can be overridden."""
+        from trollflow2.dict_tools import plist_iter
+        config = _read_test_config("""
+area: euron1
+output_dir: /data/out
+fname_pattern: "{productname}.{format}"
+formats: [{format: tif, writer: geotiff}]
+products:
+  overview: {productname: overview}
+  ir108: {output_dir: /data/ir}
+workers: []
+""")
+        fmats = {fmat["product"]: fmat for fmat, _ in plist_iter(config["product_list"])}
+        assert fmats["overview"]["output_dir"] == "/data/out"
+        assert fmats["overview"]["format"] == "tif"
+        assert fmats["ir108"]["output_dir"] == "/data/ir"
+        assert fmats["ir108"]["area"] == "euron1"
+
+    def test_products_saved_together_are_tuples(self):
+        """Test that the `!tuple` YAML tag works for products saved together."""
+        config = _read_test_config("""
+area: euron1
+products:
+  ("ct", "ctth"): {}
+workers: []
+""")
+        assert ("ct", "ctth") in config["product_list"]["areas"]["euron1"]["products"]
+
     @pytest.mark.parametrize("null", ["null", "~", "Null", "NULL"])
     def test_null_area_is_named_none(self, null):
         """Test that every YAML spelling of the nameless area becomes "None"."""
         from trollflow2.launcher import read_config
         config = read_config(raw_string=f"""
-product_list:
-  areas:
-      {null}:
-        products:
-          overview:
-            productname: overview
+area: {null}
+products:
+  overview:
+    productname: overview
+workers: []
 """)
-        areas = config["product_list"]["areas"]
-        assert "None" in areas
-        assert None not in areas
+        assert list(config["product_list"]["areas"]) == ["None"]
 
     def test_values_containing_null_are_left_alone(self):
-        """Test that "null:" inside a value is not rewritten.
-
-        The nameless area used to be handled by replacing "null:" with "None:"
-        in the raw YAML text, which also hit quoted values.
-        """
+        """Test that "null:" inside a value is not rewritten."""
         from trollflow2.launcher import read_config
         config = read_config(raw_string="""
-product_list:
-  output_dir: "s3://bucket/null:staging/"
-  fname_pattern: "{platform_name}_null:{productname}.{format}"
-  areas:
-      null:
-        products:
-          overview:
-            productname: overview
+area: null
+output_dir: "s3://bucket/null:staging/"
+fname_pattern: "{platform_name}_null:{productname}.{format}"
+products:
+  overview:
+    productname: overview
+workers: []
 """)
         product_list = config["product_list"]
         assert product_list["output_dir"] == "s3://bucket/null:staging/"
         assert product_list["fname_pattern"] == "{platform_name}_null:{productname}.{format}"
-        assert "None" in product_list["areas"]
 
-    def test_areas_keep_their_order(self):
-        """Test that naming the null area does not reorder the areas."""
+    def test_old_format_is_an_error(self):
+        """Test that a product list in the old, multi-area format is refused with a pointer to migrating it."""
         from trollflow2.launcher import read_config
-        config = read_config(raw_string="""
-product_list:
-  areas:
-      euron1:
-        products: {overview: {productname: overview}}
-      null:
-        products: {overview: {productname: overview}}
-      germ:
-        products: {overview: {productname: overview}}
-""")
-        assert list(config["product_list"]["areas"]) == ["euron1", "None", "germ"]
-
-    def test_null_area_clashing_with_a_none_area_is_an_error(self):
-        """Test that a null area and an area named "None" are not merged silently."""
-        from trollflow2.launcher import read_config
-        with pytest.raises(ValueError, match="rename one of them"):
+        with pytest.raises(ValueError, match="old format"):
             read_config(raw_string="""
 product_list:
   areas:
-      null:
-        products: {overview: {productname: overview}}
-      "None":
-        products: {overview: {productname: overview}}
+    euron1:
+      products: {overview: {productname: overview}}
+workers: []
 """)
 
-    def test_config_without_areas_is_returned_as_is(self):
-        """Test that a config with no areas section does not raise."""
+    @pytest.mark.parametrize("missing", ["area", "products", "workers"])
+    def test_missing_section_is_an_error(self, missing):
+        """Test that the area, the products and the workers are required."""
         from trollflow2.launcher import read_config
-        config = read_config(raw_string="product_list:\n  something: foo\n")
-        assert config == {"product_list": {"something": "foo"}}
+        sections = {"area": "area: euron1", "products": "products: {overview: {}}", "workers": "workers: []"}
+        raw_string = "\n".join(text for section, text in sections.items() if section != missing)
+        with pytest.raises(ValueError, match=f"missing {missing}"):
+            read_config(raw_string=raw_string)
+
+    def test_several_areas_is_an_error(self):
+        """Test that only one area can be configured."""
+        from trollflow2.launcher import read_config
+        with pytest.raises(ValueError, match="exactly one area"):
+            read_config(raw_string="area: [euron1, germ]\nproducts: {overview: {}}\nworkers: []\n")
 
 
 class TestProcess(TestCase):
@@ -562,7 +327,8 @@ class TestProcess(TestCase):
                                            sendmail=mock.DEFAULT,
                                            expand=mock.DEFAULT,
                                            yaml=mock.DEFAULT,
-                                           file_list_to_jobs=mock.DEFAULT,
+                                           to_internal_config=mock.DEFAULT,
+                                           create_job=mock.DEFAULT,
                                            open=mock.DEFAULT,
                                            get_dask_distributed_client=mock.DEFAULT)
         mocks = self.patcher.start()
@@ -572,7 +338,7 @@ class TestProcess(TestCase):
 
         self.open = mocks["open"]
         fid = mock.MagicMock()
-        fid.read.return_value = yaml_test1
+        fid.read.return_value = yaml_test_minimal
         self.open.return_value.__enter__.return_value = fid
 
         self.yaml = mocks["yaml"]
@@ -590,8 +356,8 @@ class TestProcess(TestCase):
         # Return something resembling a config
         self.expand.return_value = {"workers": [{"fun": self.fake_plugin}]}
 
-        self.file_list_to_jobs = mocks["file_list_to_jobs"]
-        self.file_list_to_jobs.return_value = {1: {"job1": dict([])}}
+        self.create_job = mocks["create_job"]
+        self.create_job.return_value = {"job1": dict([])}
 
         self.queue = mock.MagicMock()
 
@@ -620,12 +386,22 @@ class TestProcess(TestCase):
     def test_workers_config_is_passed_down(self):
         """Test that the workers config is used."""
         process_files([], self.msg.data, "prod_list", self.queue)
-        self.file_list_to_jobs.assert_called_with([], {"workers": [{"fun": self.fake_plugin}]}, self.msg.data)
+        self.create_job.assert_called_with([], {"workers": [{"fun": self.fake_plugin}]}, self.msg.data, self.queue)
 
     def test_plugin_is_used(self):
         """Test that the plugin is being used."""
         process_files([], self.msg.data, "prod_list", self.queue)
-        self.fake_plugin.assert_called_with({"job1": {}, "processing_priority": 1, "produced_files": self.queue})
+        self.fake_plugin.assert_called_with({"job1": {}})
+
+    def test_abort_processing_skips_the_remaining_workers(self, caplog):
+        """Test that the remaining workers are skipped after a worker aborts the processing."""
+        from trollflow2.launcher import AbortProcessing
+        self.fake_plugin.side_effect = AbortProcessing("Not enough coverage")
+        second_plugin = mock.MagicMock()
+        self.expand.return_value = {"workers": [{"fun": self.fake_plugin}, {"fun": second_plugin}]}
+        process_files([], self.msg.data, "prod_list", self.queue)
+        second_plugin.assert_not_called()
+        assert "Not enough coverage" in caplog.text
 
     def test_dask_client_is_used(self):
         """Test that the dask client is used."""
@@ -851,25 +627,20 @@ class FakeQueue:
         except KeyError:
             raise queue.Empty
 
-    def qsize(self):
-        """Get queue size."""
-        return len(self._files)
 
-
-def _run_check_results(start_time, exitcode, produced_files, caplog):
+def _run_check_results(start_time, produced_files, caplog):
     from trollflow2.launcher import check_results
 
     with caplog.at_level(logging.DEBUG):
-        check_results(produced_files, start_time, exitcode)
+        check_results(produced_files, start_time)
     return caplog.text
 
 
 def test_check_results_empty_file(tmp_path, caplog):
     """Test functionality for check_results."""
     start_time = datetime.datetime(1900, 1, 1)
-    exitcode = 0
     produced_files = FakeQueue(0, 3, tmp_path)
-    caplog_text = _run_check_results(start_time, exitcode, produced_files, caplog)
+    caplog_text = _run_check_results(start_time, produced_files, caplog)
     assert "Empty file detected" in caplog_text
     assert "files produced nominally" not in caplog_text
 
@@ -877,9 +648,8 @@ def test_check_results_empty_file(tmp_path, caplog):
 def test_check_results_missing_file(tmp_path, caplog):
     """Test functionality for check_results."""
     start_time = datetime.datetime(1900, 1, 1)
-    exitcode = 0
     produced_files = FakeQueue(5, 8, tmp_path, skip=[6])
-    caplog_text = _run_check_results(start_time, exitcode, produced_files, caplog)
+    caplog_text = _run_check_results(start_time, produced_files, caplog)
     assert "Missing file" in caplog_text
     assert "files produced nominally" not in caplog_text
 
@@ -887,42 +657,22 @@ def test_check_results_missing_file(tmp_path, caplog):
 def test_check_results_nominal(tmp_path, caplog):
     """Test functionality for check_results."""
     start_time = datetime.datetime(1900, 1, 1)
-    exitcode = 0
     produced_files = FakeQueue(10, 13, tmp_path)
     with mock.patch("trollflow2.launcher.datetime") as dd:
         dd.now.return_value = datetime.datetime(1927, 5, 20, 0, 0)
-        caplog_text = _run_check_results(start_time, exitcode, produced_files, caplog)
+        caplog_text = _run_check_results(start_time, produced_files, caplog)
     assert "All 3 files produced nominally in 10000 days" in caplog_text
-
-
-def test_check_results_crash(tmp_path, caplog):
-    """Test functionality for check_results."""
-    start_time = datetime.datetime(1900, 1, 1)
-    exitcode = 1
-    produced_files = FakeQueue(10, 13, tmp_path)
-    caplog_text = _run_check_results(start_time, exitcode, produced_files, caplog)
-    assert "Process crashed with exit code 1" in caplog_text
-
-
-def test_check_results_killed(tmp_path, caplog):
-    """Test functionality for check_results."""
-    start_time = datetime.datetime(1900, 1, 1)
-    exitcode = -1
-    produced_files = FakeQueue(10, 13, tmp_path)
-    caplog_text = _run_check_results(start_time, exitcode, produced_files, caplog)
-    assert "Process killed with signal 1" in caplog_text
 
 
 def test_check_results_s3_nominally(tmp_path, caplog):
     """Test functionality for check_results."""
     start_time = datetime.datetime(1900, 1, 1)
-    exitcode = 0
     s3fs_mock = mock.MagicMock()
     with mock.patch.dict("sys.modules", {"s3fs": s3fs_mock}):
         produced_files = FakeQueue(0, 3, "s3://bucket-name", write=False)
         s3fs_mock.S3FileSystem.return_value.stat.return_value = {"size": 0}
         caplog_text = _run_check_results(
-            start_time, exitcode, produced_files, caplog)
+            start_time, produced_files, caplog)
         assert "Empty file detected" in caplog_text
         assert "files produced nominally" not in caplog_text
 
@@ -930,13 +680,12 @@ def test_check_results_s3_nominally(tmp_path, caplog):
 def test_check_results_s3_missing_file(tmp_path, caplog):
     """Test functionality for check_results."""
     start_time = datetime.datetime(1900, 1, 1)
-    exitcode = 0
     s3fs_mock = mock.MagicMock()
     with mock.patch.dict("sys.modules", {"s3fs": s3fs_mock}):
         produced_files = FakeQueue(5, 8, tmp_path, skip=[6])
         s3fs_mock.S3FileSystem.return_value.stat.side_effect = FileNotFoundError
         caplog_text = _run_check_results(
-            start_time, exitcode, produced_files, caplog)
+            start_time, produced_files, caplog)
         assert "Missing file" in caplog_text
         assert "files produced nominally" not in caplog_text
 
@@ -944,22 +693,26 @@ def test_check_results_s3_missing_file(tmp_path, caplog):
 def test_check_results_s3_file_exists(tmp_path, caplog):
     """Test functionality for check_results."""
     start_time = datetime.datetime(1900, 1, 1)
-    exitcode = 0
     s3fs_mock = mock.MagicMock()
     with mock.patch.dict("sys.modules", {"s3fs": s3fs_mock}):
         from trollflow2.launcher import check_results
         produced_files = FakeQueue(10, 13, "s3://bucket-name/", write=False)
-        check_results(produced_files, start_time, exitcode)
+        check_results(produced_files, start_time)
         assert mock.call("s3://bucket-name/file10") in s3fs_mock.S3FileSystem.return_value.stat.mock_calls
         assert mock.call("s3://bucket-name/file11") in s3fs_mock.S3FileSystem.return_value.stat.mock_calls
         assert mock.call("s3://bucket-name/file12") in s3fs_mock.S3FileSystem.return_value.stat.mock_calls
 
 
-def test_check_results_returns_error_status(tmp_path):
-    """Test that check_results tells whether errors were detected."""
+def test_check_results_returns_the_nominal_files_and_error_status(tmp_path, caplog):
+    """Test that check_results checks every file, and tells which were nominal and whether errors were detected."""
     from trollflow2.launcher import check_results
 
     start_time = datetime.datetime(1900, 1, 1)
-    assert check_results(FakeQueue(10, 13, tmp_path), start_time, 0) is False
-    assert check_results(FakeQueue(20, 23, tmp_path, skip=[21]), start_time, 0) is True
-    assert check_results(FakeQueue(30, 33, tmp_path), start_time, 1) is True
+    nominal_files, error_detected = check_results(FakeQueue(10, 13, tmp_path), start_time)
+    assert sorted(os.path.basename(fname) for fname in nominal_files) == ["file10", "file11", "file12"]
+    assert error_detected is False
+
+    nominal_files, error_detected = check_results(FakeQueue(20, 24, tmp_path, skip=[21, 22]), start_time)
+    assert sorted(os.path.basename(fname) for fname in nominal_files) == ["file20", "file23"]
+    assert error_detected is True
+    assert caplog.text.count("Missing file") == 2

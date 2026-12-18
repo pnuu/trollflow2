@@ -38,12 +38,9 @@ import numpy as np
 import pytest
 import rasterio
 import xarray as xr
-from posttroll.message import Message
-from posttroll.testing import patched_publisher
 from pyresample.geometry import DynamicAreaDefinition, create_area_def
 
-from trollflow2.launcher import read_config
-from trollflow2.tests.utils import TestCase, create_filenames_and_topics
+from trollflow2.tests.utils import TestCase, read_internal_config
 
 yaml_test1 = """
 product_list:
@@ -95,80 +92,6 @@ product_list:
                 writer: geotiff
 """
 
-yaml_test_publish = """
-product_list:
-  something: foo
-  min_coverage: 5.0
-  publish_topic: /raster/
-  extra_metadata:
-    processing_center: SMHI
-  areas:
-      euron1:
-        areaname: euron1_in_fname
-        min_coverage: 20.0
-        products:
-          cloud_top_height:
-            productname: cloud_top_height_in_fname
-            output_dir: /tmp/satdmz/pps/www/latest_2018/
-            formats:
-              - format: png
-                writer: simple_image
-                filename: /tmp/satdmz/pps/www/latest_2018/NOAA-15_20190217_0600_euron1_in_fname_ctth_static.png
-                dispatch:
-                  - hostname: ftp.important_client.com
-                    scheme: ftp
-                    path: "/somewhere/{platform_name:s}_{start_time:%Y%m%d_%H%M}_{areaname:s}_ctth_static.{format}"
-              - format: jpg
-                writer: simple_image
-                fill_value: 0
-                filename: /tmp/satdmz/pps/www/latest_2018/NOAA-15_20190217_0600_euron1_in_fname_ctth_static.jpg
-            fname_pattern: "{platform_name:s}_{start_time:%Y%m%d_%H%M}_{areaname:s}_ctth_static.{format}"
-
-      germ:
-        areaname: germ_in_fname
-        fname_pattern: "{start_time:%Y%m%d_%H%M}_{areaname:s}_{productname}.{format}"
-        products:
-          cloudtype:
-            productname: cloudtype_in_fname
-            output_dir: /tmp/satdmz/pps/www/latest_2018/
-            formats:
-              - format: png
-                writer: simple_image
-                filename: /tmp/satdmz/pps/www/latest_2018/NOAA-15_20190217_0600_germ_in_fname_ct.png
-
-      omerc_bb:
-        areaname: omerc_bb
-        output_dir: /tmp
-        products:
-          ct:
-            productname: ct
-            formats:
-              - format: nc
-                writer: cf
-                filename: /tmp/satdmz/pps/www/latest_2018/NOAA-15_20190217_0600_omerc_bb_in_fname_ct.png
-          cloud_top_height:
-            productname: cloud_top_height
-            formats:
-              - format: tif
-                writer: geotiff
-                filename: /tmp/satdmz/pps/www/latest_2018/NOAA-15_20190217_0600_omerc_bb_in_fname_ctth.png
-      null:
-          areaname: satproj
-          fname_pattern: "{start_time:%Y%m%d_%H%M}_{areaname:s}_{productname}.{format}"
-          output_dir: /tmp
-          products:
-            ("chl_nn", "chl_oc4me", "trsp", "tsm_nn", "iop_nn", "mask", "latitude", "longitude"):
-              min_sunlight_coverage: 10
-              productname: sat_coast
-              publish_topic: /nc/2C/olcil2
-              formats:
-                - format: nc
-                  writer: cf
-                  encoding:
-                    latitude: {'dtype': 'int32', 'scale_factor': 1.0e-6, '_FillValue': -200000000, 'zlib': true}
-                    longitude: {'dtype': 'int32', 'scale_factor': 1.0e-6, '_FillValue': -200000000, 'zlib': true}
-"""
-
 yaml_test3 = """
 product_list:
   something: foo
@@ -209,10 +132,6 @@ product_list:
             formats:
               - format: png
                 writer: simple_image
-                dispatch:
-                  - hostname: ftp.important_client.com
-                    scheme: ftp
-                    path: "/somewhere/{platform_name:s}_{start_time:%Y%m%d_%H%M}_{areaname:s}_ctth_static.{format}"
               - format: jpg
                 writer: simple_image
                 fill_value: 0
@@ -280,10 +199,6 @@ input_mda = {"orig_platform_name": "noaa15", "orbit_number": 7993,
                          {"uri": "/home/a001673/data/satellite/test_trollflow2/S_NWC_CT_noaa15_07993_20190217T0600111Z_20190217T0615104Z.nc",  # noqa
                           "uid": "S_NWC_CT_noaa15_07993_20190217T0600111Z_20190217T0615104Z.nc"}],
              "sensor": ["avhrr"]}
-
-YAML_FILE_PUBLISHER = """
-!!python/object:trollflow2.plugins.FilePublisher {port: 40002, nameservers: [localhost]}
-"""
 
 SCENE_START_TIME = dt.datetime.now(dt.timezone.utc)
 SCENE_END_TIME = SCENE_START_TIME + dt.timedelta(minutes=15)
@@ -454,11 +369,6 @@ class TestSaveDatasets(TestCase):
                                 "filename": "/tmp/satdmz/pps/www/latest_2018/NOAA-15_20190217_0600_euron1_in_fname_ctth_static.png",  # noqa
                                 "format": "png",
                                 "writer": "simple_image",
-                                "dispatch": [{
-                                    "hostname": "ftp.important_client.com",
-                                    "scheme": "ftp",
-                                    "path": "/somewhere/{platform_name:s}_{start_time:%Y%m%d_%H%M}_{areaname:s}_ctth_static.{format}",  # noqa
-                                 }],
                              },
                              {
                                  "filename":
@@ -599,7 +509,6 @@ class TestSaveDatasets(TestCase):
                                  "SatelliteNameID": 0,
                                  "output_dir": str(output_dir),
                                  "fname_pattern": "pattern",
-                                 "dispatch": {},
                                  "use_tmp_file": False,
                                  "staging_zone": "staging",
                                  }
@@ -617,7 +526,7 @@ class TestSaveDatasets(TestCase):
 
         assert "PhysicUnit" in job["resampled_scenes"]["euron1"].mock_calls[0].kwargs.keys()
         for absent in {"use_tmp_file", "staging_zone", "output_dir",
-                       "fname_pattern", "dispatch", "call_on_done"}:
+                       "fname_pattern", "call_on_done"}:
             assert absent not in job["resampled_scenes"]["euron1"].mock_calls[0].kwargs.keys()
 
 
@@ -627,7 +536,7 @@ def _create_job_for_save_datasets():
     job["input_mda"] = input_mda
 
     job["product_list"] = {
-        "product_list": read_config(raw_string=yaml_test_save, Loader=UnsafeLoader)["product_list"],
+        "product_list": read_internal_config(yaml_test_save, Loader=UnsafeLoader)["product_list"],
     }
     job["resampled_scenes"] = {}
     job["produced_files"] = mock.Mock()
@@ -804,7 +713,7 @@ def test_save_datasets_callback_move_check_products(tmp_path, caplog, fake_scene
     job["produced_files"] = queue.SimpleQueue()
     save_datasets(job)
     with caplog.at_level(logging.INFO):
-        check_results(job["produced_files"], dt.datetime(2001, 2, 3, 4, 5, 6), 0)
+        check_results(job["produced_files"], dt.datetime(2001, 2, 3, 4, 5, 6))
     assert "All 3 files produced nominally" in caplog.text
 
 
@@ -821,10 +730,10 @@ class TestCreateScene(TestCase):
             import trollflow2.plugins
             trollflow2.plugins.satpy_version = satpy_version = "0.26.0"
         with mock.patch("trollflow2.plugins.Scene", autospec=True) as scene:
-            scene.return_value = "foo"
+            scene.return_value = mock.MagicMock(sensor_names={"avhrr-3"})
             job = {"input_filenames": "bar", "product_list": {}}
             create_scene(job)
-            assert job["scene"] == "foo"
+            assert job["scene"] is scene.return_value
             if satpy_version <= "0.25.1":
                 scene.assert_called_with(filenames="bar", reader=None,
                                          reader_kwargs=None, ppp_config_dir=None)
@@ -842,6 +751,42 @@ class TestCreateScene(TestCase):
                                          reader_kwargs=None)
 
 
+def test_create_scene_adds_scene_metadata_to_input_mda():
+    """Test that the scene times and sensors are added to the input metadata, unless already given."""
+    from trollflow2.plugins import create_scene
+
+    with mock.patch("trollflow2.plugins.Scene", autospec=True) as scene:
+        scene.return_value = mock.MagicMock(start_time=SCENE_START_TIME, end_time=SCENE_END_TIME,
+                                            sensor_names={"avhrr-3"})
+        job = {"input_filenames": ["bar"], "product_list": {}, "input_mda": {}}
+        create_scene(job)
+        assert job["input_mda"] == {"start_time": SCENE_START_TIME, "end_time": SCENE_END_TIME,
+                                    "sensor": "avhrr-3"}
+
+        scene.return_value.sensor_names = {"viirs", "avhrr-3"}
+        job = {"input_filenames": ["bar"], "product_list": {},
+               "input_mda": {"start_time": JOB_INPUT_MDA_START_TIME}}
+        create_scene(job)
+        assert job["input_mda"] == {"start_time": JOB_INPUT_MDA_START_TIME, "end_time": SCENE_END_TIME,
+                                    "sensor": ["avhrr-3", "viirs"]}
+
+
+def test_load_composites_adds_platform_name_to_input_mda():
+    """Test that the platform name of the loaded data is added to the input metadata, unless already given."""
+    from trollflow2.plugins import load_composites
+
+    product_list = {"product_list": {"areas": {"euron1": {"products": {"ct": {}}}}}}
+    scene = mock.MagicMock()
+    scene.values.return_value = [xr.DataArray([0], attrs={}), xr.DataArray([0], attrs={"platform_name": "NOAA-15"})]
+    job = {"product_list": product_list, "scene": scene, "input_mda": {}}
+    load_composites(job)
+    assert job["input_mda"] == {"platform_name": "NOAA-15"}
+
+    job = {"product_list": product_list, "scene": scene, "input_mda": {"platform_name": "noaa15"}}
+    load_composites(job)
+    assert job["input_mda"] == {"platform_name": "noaa15"}
+
+
 class TestLoadComposites(TestCase):
     """Test case for loading composites."""
 
@@ -849,7 +794,7 @@ class TestLoadComposites(TestCase):
         """Set up the test case."""
         super().setup_method()
         from yaml import UnsafeLoader
-        self.product_list = read_config(raw_string=yaml_test1, Loader=UnsafeLoader)
+        self.product_list = read_internal_config(yaml_test1, Loader=UnsafeLoader)
 
     def test_load_composites(self, caplog):
         """Test loading composites."""
@@ -908,7 +853,7 @@ class TestAggregate(TestCase):
         """Set up the test case."""
         super().setup_method()
         from yaml import UnsafeLoader
-        self.product_list = read_config(raw_string=yaml_test1, Loader=UnsafeLoader)
+        self.product_list = read_internal_config(yaml_test1, Loader=UnsafeLoader)
 
     def test_aggregate_returns_aggregated_scene(self):
         """Test aggregating."""
@@ -945,7 +890,7 @@ class TestResample:
     def setup_method(self):
         """Set up the test case."""
         from yaml import UnsafeLoader
-        self.product_list = read_config(raw_string=yaml_test1, Loader=UnsafeLoader)
+        self.product_list = read_internal_config(yaml_test1, Loader=UnsafeLoader)
 
     def test_resample(self):
         """Test resampling."""
@@ -1100,7 +1045,7 @@ class TestResampleNullArea(TestCase):
         """Set up the test case."""
         super().setup_method()
         from yaml import UnsafeLoader
-        self.product_list = read_config(raw_string=yaml_test_null_area, Loader=UnsafeLoader)
+        self.product_list = read_internal_config(yaml_test_null_area, Loader=UnsafeLoader)
 
     def test_resample_null_area(self):
         """Test handling a `None` area in resampling."""
@@ -1140,7 +1085,7 @@ class TestSunlightCovers(TestCase):
         """Set up the test case."""
         super().setup_method()
         from yaml import UnsafeLoader
-        self.product_list = read_config(raw_string=yaml_test1, Loader=UnsafeLoader)
+        self.product_list = read_internal_config(yaml_test1, Loader=UnsafeLoader)
         self.input_mda = {"platform_name": "NOAA-15",
                           "sensor": "avhrr-3",
                           "start_time": dt.datetime(2019, 4, 7, 20, 52),
@@ -1233,7 +1178,7 @@ class TestCheckSunlightCoverage(TestCase):
         """Set up the test case."""
         super().setup_method()
         from yaml import UnsafeLoader
-        self.product_list = read_config(raw_string=yaml_test3, Loader=UnsafeLoader)
+        self.product_list = read_internal_config(yaml_test3, Loader=UnsafeLoader)
         self.input_mda = {"platform_name": "NOAA-15",
                           "sensor": "avhrr-3",
                           "start_time": dt.datetime(2019, 1, 19, 11),
@@ -1363,7 +1308,7 @@ class TestCovers(TestCase):
         """Set up the test case."""
         super().setup_method()
         from yaml import UnsafeLoader
-        self.product_list = read_config(raw_string=yaml_test1, Loader=UnsafeLoader)
+        self.product_list = read_internal_config(yaml_test1, Loader=UnsafeLoader)
         self.input_mda = {"platform_name": "NOAA-15",
                           "sensor": "avhrr-3",
                           "start_time": dt.datetime(2019, 1, 19, 11),
@@ -1739,7 +1684,7 @@ class TestSZACheck(TestCase):
 
 def _get_product_list_and_job(add_sza_limits=False):
     from yaml import UnsafeLoader
-    product_list = read_config(raw_string=yaml_test1, Loader=UnsafeLoader)
+    product_list = read_internal_config(yaml_test1, Loader=UnsafeLoader)
     if add_sza_limits:
         _add_sunzen_limits(product_list)
     job = _create_job(product_list)
@@ -1776,7 +1721,7 @@ class TestOverviews(TestCase):
         """Set up the test case."""
         super().setup_method()
         from yaml import BaseLoader
-        self.product_list = read_config(raw_string=yaml_test1, Loader=BaseLoader)
+        self.product_list = read_internal_config(yaml_test1, Loader=BaseLoader)
 
     def test_add_overviews(self):
         """Test adding overviews."""
@@ -1796,373 +1741,6 @@ class TestOverviews(TestCase):
             dst.build_overviews.assert_called_once_with([4], resampling.average)
             dst.update_tags.assert_called_once_with(ns="rio_overview",
                                                     resampling="average")
-
-
-class TestFilePublisher(TestCase):
-    """Test case for File publisher."""
-
-    def setup_method(self):
-        """Set up the test case."""
-        super().setup_method()
-        from yaml import UnsafeLoader
-        self.product_list = read_config(raw_string=yaml_test_publish, Loader=UnsafeLoader)
-        # Skip omerc_bb area, there"s no fname_pattern
-        del self.product_list["product_list"]["areas"]["omerc_bb"]
-        self.input_mda = input_mda.copy()
-        self.input_mda["uri"] = "foo.nc"
-
-    def test_filepublisher_is_started(self):
-        """Test that the filepublisher is started."""
-        from trollflow2.plugins import FilePublisher
-        with mock.patch("posttroll.publisher.NoisyPublisher") as NoisyPublisher:
-            _ = FilePublisher()
-            NoisyPublisher.return_value.start.assert_called_once()
-
-    def test_filepublisher_is_stopped_on_exit(self):
-        """Test that the filepublisher is stopped on exit."""
-        from trollflow2.plugins import FilePublisher
-        with mock.patch("posttroll.publisher.NoisyPublisher"):
-            publisher = mock.MagicMock()
-            pub = FilePublisher()
-            pub.pub = publisher
-            pub.__del__()
-            publisher.stop.assert_called()
-            assert pub.pub is None
-
-    def test_publisher_is_deleted_from_instance(self):
-        """Real test."""
-        import gc
-
-        from posttroll.testing import patched_publisher
-
-        from trollflow2.plugins import FilePublisher
-        with patched_publisher():
-            file_pub = FilePublisher(nameservers=False, port=2023)
-            publisher = file_pub.pub
-            file_pub.__del__()
-            assert file_pub not in gc.get_referrers(publisher)
-
-    def test_filepublisher_with_compose(self):
-        """Test filepublisher with compose."""
-        from satpy import Scene
-        from satpy.tests.utils import make_dataid
-
-        from trollflow2.plugins import FilePublisher
-
-        scn_euron1 = Scene()
-        dataid = make_dataid(name="cloud_top_height", resolution=1000)
-        scn_euron1[dataid] = mock.MagicMock()
-        job = {"product_list": self.product_list,
-               "input_mda": self.input_mda,
-               "resampled_scenes": dict(euron1=scn_euron1)}
-
-        with patched_publisher() as published_messages:
-            pub = FilePublisher(nameservers=False, port=2009)
-            product_list = self.product_list.copy()
-            product_list["product_list"]["publish_topic"] = "/{areaname}/{productname}"
-            _ = create_filenames_and_topics(job)
-
-            pub(job)
-
-        assert len(published_messages) == 3
-
-        formats = []
-        directory = "/tmp/satdmz/pps/www/latest_2018/"
-        filename_base = "NOAA-15_20190217_0600_euron1_in_fname_ctth_static"
-        for rawmsg in published_messages:
-            msg = Message(rawstr=rawmsg)
-            if msg.type == "file":
-                assert msg.data["area"] == "euron1"
-                assert msg.data["product"] == "cloud_top_height"
-                assert msg.data["uri"].startswith(os.path.join(directory, filename_base))
-                assert msg.data["processing_center"] == "SMHI"
-                assert msg.subject == "/euron1_in_fname/cloud_top_height_in_fname"
-                formats.append(msg.data["format"])
-        assert formats == ["png", "jpg"]
-        del pub
-
-    def test_filepublisher_without_compose(self):
-        """Test filepublisher without compose."""
-        from satpy import Scene
-        from satpy.tests.utils import make_dataid
-        scn_euron1 = Scene()
-        dataid = make_dataid(name="cloud_top_height", resolution=1000)
-        scn_euron1[dataid] = mock.MagicMock()
-        job = {"product_list": self.product_list,
-               "input_mda": self.input_mda,
-               "resampled_scenes": dict(euron1=scn_euron1)}
-
-        with patched_publisher() as published_messages:
-            pub, topics = self._run_publisher_on_job(job)
-        assert len(published_messages) == 3
-
-        formats = []
-        directory = "/tmp/satdmz/pps/www/latest_2018/"
-        filename_base = "NOAA-15_20190217_0600_euron1_in_fname_ctth_static"
-        for rawmsg in published_messages:
-            msg = Message(rawstr=rawmsg)
-            if msg.type == "file":
-                assert msg.data["area"] == "euron1"
-                assert msg.data["product"] == "cloud_top_height"
-                assert msg.data["uri"].startswith(os.path.join(directory, filename_base))
-                assert msg.subject in topics
-                formats.append(msg.data["format"])
-        assert formats == ["png", "jpg"]
-        del pub
-
-    def test_filepublisher_s3_files(self):
-        """Test filepublisher with files saved to S3."""
-        from satpy import Scene
-        from satpy.tests.utils import make_dataid
-
-        scn_euron1 = Scene()
-        dataid = make_dataid(name="cloud_top_height", resolution=1000)
-        scn_euron1[dataid] = mock.MagicMock()
-        job = {"product_list": self.product_list,
-               "input_mda": self.input_mda,
-               "resampled_scenes": dict(euron1=scn_euron1)}
-
-        with patched_publisher() as published_messages:
-            _, _ = self._run_publisher_on_job(job, s3_paths=True)
-            for rawmsg in published_messages:
-                msg = Message(rawstr=rawmsg)
-                if msg.type == "dispatch":
-                    uri = msg.data["file_mda"]["uri"]
-                else:
-                    uri = msg.data["uri"]
-                assert uri.startswith("s3://bucket-name/")
-
-    def test_non_existing_products_are_not_published(self):
-        """Test that non existing products are not published."""
-        from satpy import Scene
-
-        scn = _get_mocked_scene_with_properties()
-        job = {"scene": scn, "product_list": self.product_list, "input_mda": self.input_mda,
-               "resampled_scenes": dict(euron1=Scene(), germ=Scene())}
-
-        with patched_publisher() as published_messages:
-            self._run_publisher_on_job(job)
-        assert len(published_messages) == 0
-
-    def test_multiple_dataset_files_can_be_published(self):
-        """Test that netcdf files with multiple datasets can be published normally."""
-        from satpy import Scene
-        from satpy.tests.utils import make_dataid
-
-        resampled_scene = Scene()
-        resampled_scene[make_dataid(name="latitude")] = np.ones((4, 4))
-
-        scn = _get_mocked_scene_with_properties()
-        job = {"scene": scn, "product_list": self.product_list, "input_mda": self.input_mda,
-               "resampled_scenes": {"None": resampled_scene}}
-
-        with patched_publisher() as published_messages:
-            self._run_publisher_on_job(job)
-
-        assert len(published_messages) == 1
-        product = ["chl_nn", "chl_oc4me", "trsp", "tsm_nn", "iop_nn", "mask", "latitude", "longitude"]
-        assert Message(rawstr=published_messages[0]).data["product"] == product
-
-    def _run_publisher_on_job(self, job, s3_paths=False):
-        """Run a publisher on *job*."""
-        from trollflow2.dict_tools import plist_iter
-        from trollflow2.plugins import FilePublisher
-
-        pub = FilePublisher(nameservers=False, port=2023)
-        product_list = self.product_list.copy()
-        product_list["product_list"]["publish_topic"] = "/static_topic"
-        topics = create_filenames_and_topics(job)
-        if s3_paths:
-            # Replace local directory paths with S3 paths
-            for _fmt, fmt_config in plist_iter(job["product_list"]["product_list"]):
-                fname = os.path.basename(fmt_config["filename"])
-                fmt_config["filename"] = "s3://bucket-name/" + fname
-
-        pub(job)
-        return pub, topics
-
-    @staticmethod
-    def _create_filenames_and_topics(job):
-        """Create the filenames and topics for *job*."""
-        import os.path
-
-        from trollsift import compose
-
-        from trollflow2.dict_tools import plist_iter
-
-        topic_pattern = job["product_list"]["product_list"]["publish_topic"]
-        topics = []
-
-        for fmat, fmat_config in plist_iter(job["product_list"]["product_list"],
-                                            job["input_mda"].copy()):
-            fname_pattern = fmat["fname_pattern"]
-            filename = compose(os.path.join(fmat["output_dir"],
-                                            fname_pattern), fmat)
-            fmat.pop("format", None)
-            fmat_config["filename"] = filename
-            topics.append(compose(topic_pattern, fmat))
-
-        return topics
-
-    def test_filepublisher_kwargs_direct_instance_defaults(self):
-        """Test filepublisher keyword argument usage.
-
-        Direct instantation, default settings.
-        """
-        from trollflow2.plugins import FilePublisher
-
-        with mock.patch("trollflow2.plugins.Message"), \
-                mock.patch.multiple(
-                    "posttroll.publisher", NoisyPublisher=mock.DEFAULT, Publisher=mock.DEFAULT) as mocks:
-            NoisyPublisher = mocks["NoisyPublisher"]
-            Publisher = mocks["Publisher"]
-
-            pub = FilePublisher()
-            NoisyPublisher.assert_called_once()
-            assert pub.pub is NoisyPublisher.return_value
-            assert mock.call("l2processor", port=0, aliases=None, broadcast_interval=2,
-                             nameservers="", min_port=None, max_port=None) in NoisyPublisher.mock_calls
-            Publisher.assert_not_called()
-            assert pub.port == 0
-            assert pub.nameservers == ""
-
-    def test_filepublisher_kwargs_direct_instance_user_settings(self):
-        """Test filepublisher keyword argument usage.
-
-        Direct instantation, user settings.
-        """
-        from trollflow2.plugins import FilePublisher
-
-        with mock.patch("trollflow2.plugins.Message"), \
-                mock.patch.multiple(
-                    "posttroll.publisher", NoisyPublisher=mock.DEFAULT, Publisher=mock.DEFAULT) as mocks:
-            NoisyPublisher = mocks["NoisyPublisher"]
-
-            pub = FilePublisher(port=40000, nameservers=["localhost"])
-            assert mock.call("l2processor", port=40000, aliases=None, broadcast_interval=2,
-                             nameservers=["localhost"], min_port=None, max_port=None) in NoisyPublisher.mock_calls
-            assert pub.port == 40000
-            assert pub.nameservers == ["localhost"]
-
-    def test_filepublisher_kwargs_direct_instance_no_nameserver(self):
-        """Test filepublisher keyword argument usage.
-
-        Direct instantation, nameserver switched off.
-        """
-        from trollflow2.plugins import FilePublisher
-
-        with mock.patch("trollflow2.plugins.Message"), \
-                mock.patch.multiple(
-                    "posttroll.publisher", NoisyPublisher=mock.DEFAULT, Publisher=mock.DEFAULT) as mocks:
-            NoisyPublisher = mocks["NoisyPublisher"]
-            Publisher = mocks["Publisher"]
-
-            _ = FilePublisher(port=40000, nameservers=False)
-            NoisyPublisher.assert_not_called()
-            call = Publisher.mock_calls[0]
-            assert call.args == ("tcp://*:40000",)
-            assert call.kwargs["name"] == "l2processor"
-
-    def test_filepublisher_kwargs(self):
-        """Test filepublisher keyword argument usage.
-
-        User settings and FilePublisher instantiated from YAML.
-        """
-        from yaml import UnsafeLoader
-
-        with mock.patch("trollflow2.plugins.Message"), \
-                mock.patch.multiple(
-                    "posttroll.publisher", NoisyPublisher=mock.DEFAULT, Publisher=mock.DEFAULT) as mocks:
-            NoisyPublisher = mocks["NoisyPublisher"]
-            Publisher = mocks["Publisher"]
-
-            fpub = read_config(raw_string=YAML_FILE_PUBLISHER, Loader=UnsafeLoader)
-            assert mock.call("l2processor", port=40002, aliases=None, broadcast_interval=2,
-                             nameservers=["localhost"], min_port=None, max_port=None) in NoisyPublisher.mock_calls
-            Publisher.assert_not_called()
-            assert fpub.pub is NoisyPublisher.return_value
-            NoisyPublisher.assert_called_once()
-            assert fpub.port == 40002
-            assert fpub.nameservers == ["localhost"]
-
-    def test_dispatch(self):
-        """Test dispatch order messages."""
-        from satpy import Scene
-        from satpy.tests.utils import make_dataid
-
-        from trollflow2.plugins import FilePublisher
-
-        scn = Scene()
-        dataid = make_dataid(name="cloud_top_height", resolution=1000)
-        scn[dataid] = mock.MagicMock()
-        job = {"product_list": self.product_list,
-               "input_mda": self.input_mda,
-               "resampled_scenes": dict(euron1=scn)}
-
-        with mock.patch("trollflow2.plugins.Message") as Message, \
-                mock.patch.multiple(
-                    "posttroll.publisher", NoisyPublisher=mock.DEFAULT, Publisher=mock.DEFAULT):
-            message = Message
-
-            pub = FilePublisher()
-            pub(job)
-            dispatches = 0
-            for args, _kwargs in message.call_args_list:
-                mda = args[2]
-                if args[1] == "file":
-                    assert "uri" in mda
-                    assert "uid" in mda
-                elif args[1] == "dispatch":
-                    assert "source" in mda
-                    assert "target" in mda
-                    assert "file_mda" in mda
-                    source = "/tmp/satdmz/pps/www/latest_2018/NOAA-15_20190217_0600_euron1_in_fname_ctth_static.png"  # noqa
-                    assert mda["source"] == source
-                    target = "ftp://ftp.important_client.com/somewhere/NOAA-15_20190217_0600_euron1_in_fname_ctth_static.png"  # noqa
-                    assert mda["target"] == target
-
-                    dispatches += 1
-            assert dispatches == 1
-
-    def test_deleting(self):
-        """Test deleting the publisher."""
-        from trollflow2.plugins import FilePublisher
-        nb_ = mock.MagicMock()
-        with mock.patch("trollflow2.plugins.Message"), \
-                mock.patch.multiple(
-                    "posttroll.publisher", NoisyPublisher=mock.DEFAULT, Publisher=mock.DEFAULT) as mocks:
-            NoisyPublisher = mocks["NoisyPublisher"]
-
-            NoisyPublisher.return_value = nb_
-            pub = FilePublisher()
-            job = {"product_list": self.product_list,
-                   "input_mda": self.input_mda,
-                   "resampled_scenes": {}}
-            pub(job)
-
-        nb_.stop.assert_not_called()
-        del pub
-        nb_.stop.assert_called_once()
-
-    def test_stopping(self):
-        """Test stopping the publisher."""
-        from trollflow2.plugins import FilePublisher
-        nb_ = mock.MagicMock()
-        with mock.patch("trollflow2.plugins.Message"), \
-                mock.patch.multiple(
-                    "posttroll.publisher", NoisyPublisher=mock.DEFAULT, Publisher=mock.DEFAULT) as mocks:
-            NoisyPublisher = mocks["NoisyPublisher"]
-
-            NoisyPublisher.return_value = nb_
-            pub = FilePublisher()
-            job = {"product_list": self.product_list,
-                   "input_mda": self.input_mda,
-                   "resampled_scenes": {}}
-            pub(job)
-
-        nb_.stop.assert_not_called()
-        pub.stop()
-        nb_.stop.assert_called_once()
 
 
 class FakeScene(dict):
