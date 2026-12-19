@@ -22,10 +22,14 @@ areaname: omerc_bb
 #   for a single product, or for a single format of a product.
 output_dir: &output_dir
   /tmp/satnfs/polar_out/pps2018/direct_readout/
+# The topic of the messages published about the produced files.  The
+#   metadata of the files can be used in it.  If not given, the topic in the
+#   pytroll-runner configuration is used.
+publish_topic: /image/{areaname}/{productname}
 use_extern_calib: false
 # Scene creation settings
 reader: nwcsaf-pps_nc
-# The metadata given to satpy_cli with --mda (and -m) can be used here.
+# The metadata of the message being processed can be used here.
 #   `start_time`, `end_time` and `sensor` are added from the scene, and
 #   `platform_name` from the loaded data, unless given.
 fname_pattern: &fname
@@ -90,6 +94,14 @@ products:
     formats:
       - format: nc
         writer: cf
+        # Extra metadata for the published message
+        # extra_metadata:
+        #   processing_level: L2
+        # Also publish a dispatch message, for eg. Trollmoves' dispatcher
+        # dispatch:
+        #   - scheme: ftp
+        #     hostname: ftp.example.com
+        #     path: /upload/{productname}_{start_time:%Y%m%d_%H%M}.{format}
     # Remove product if SZA is more than this
     #sunzen_maximum_angle: 90.0
     # Remove product if sunligth coverage is less that this
@@ -127,7 +139,7 @@ workers:
   #   - after create_scene: when area is defined in areas.yaml
   #   - after load_composites: when area is `null` (save full disk GEO data)
   #   - after resampler: for backwards compatibility
-  #   Before load_composites, `platform_name` needs to be given with --mda.
+  #   Before load_composites, `platform_name` needs to be in the message.
   # - fun: !!python/name:trollflow2.plugins.check_sunlight_coverage
   - fun: !!python/name:trollflow2.plugins.load_composites
   - fun: !!python/name:trollflow2.plugins.resample

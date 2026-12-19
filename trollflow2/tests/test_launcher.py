@@ -716,3 +716,68 @@ def test_check_results_returns_the_nominal_files_and_error_status(tmp_path, capl
     assert sorted(os.path.basename(fname) for fname in nominal_files) == ["file20", "file23"]
     assert error_detected is True
     assert caplog.text.count("Missing file") == 2
+
+
+def test_extract_filenames_from_a_collection():
+    """Test that the file names are extracted from all the datasets of a collection."""
+    from trollflow2.launcher import extract_filenames
+    mda = {"collection": [{"dataset": [{"uri": "/data/file1"}, {"uri": "/data/file2"}]},
+                          {"dataset": [{"uri": "/data/file3"}]}]}
+    assert extract_filenames(mda) == ["/data/file1", "/data/file2", "/data/file3"]
+
+
+def test_extract_filenames_with_a_filesystem():
+    """Test that FSFiles are created from the paths when the message has a filesystem."""
+    from trollflow2.launcher import extract_filenames
+    filesystem = {"cls": "fsspec.implementations.local.LocalFileSystem", "protocol": "file", "args": []}
+    mda = {"uri": "file:///data/file1", "uid": "file1", "path": "/data/file1", "filesystem": filesystem}
+    files = extract_filenames(mda)
+    assert len(files) == 1
+    assert os.fspath(files[0]) == "/data/file1"
+
+
+def _processed_job(formats, **settings):
+    return {"input_mda": {"platform_name": "sat1", "dataset": [{"uri": "/data/file1"}]},
+            "product_list": {"product_list": {**settings,
+                                              "areas": {"euron1": {"areaname": "Europe",
+                                                                   "products": {"overview": {"formats": formats}}}}}}}
+
+
+def test_create_output_messages():
+    """Test creating the messages about the produced files."""
+    from trollflow2.launcher import create_output_messages
+    formats = [{"format": "tif", "filename": "/out/overview.tif", "area_coverage_percent": 80.0,
+                "extra_metadata": {"processing": "nrt"}},
+               {"format": "png", "filename": "/out/overview.png"},
+               {"format": "nc", "filename": "/out/overview.nc"}]
+    job = _processed_job(formats, publish_topic="/image/{areaname}/{format}")
+    messages = create_output_messages(job, ["/out/overview.tif", "/out/overview.png"])
+    assert messages == [
+        {"topic": "/image/Europe/tif", "type": "file",
+         "data": {"platform_name": "sat1", "processing": "nrt", "uri": "/out/overview.tif", "uid": "overview.tif",
+                  "product": "overview", "area": "euron1", "areaname": "Europe", "format": "tif",
+                  "area_coverage_percent": 80.0}},
+        {"topic": "/image/Europe/png", "type": "file",
+         "data": {"platform_name": "sat1", "uri": "/out/overview.png", "uid": "overview.png",
+                  "product": "overview", "area": "euron1", "areaname": "Europe", "format": "png"}}]
+
+
+def test_create_output_messages_without_publish_topic():
+    """Test that the topic is None without `publish_topic`, so that pytroll-runner uses its own."""
+    from trollflow2.launcher import create_output_messages
+    job = _processed_job([{"format": "tif", "filename": "s3://bucket/overview.tif"}])
+    messages = create_output_messages(job, ["s3://bucket/overview.tif"])
+    assert messages[0]["topic"] is None
+    assert messages[0]["data"]["uri"] == "s3://bucket/overview.tif"
+
+
+def test_create_output_messages_for_dispatching():
+    """Test that dispatch messages are created for the dispatch items of the formats."""
+    from trollflow2.launcher import create_output_messages
+    formats = [{"format": "tif", "filename": "/out/overview.tif",
+                "dispatch": [{"scheme": "ftp", "hostname": "ftp.example.com", "path": "/upload/{areaname}.{format}"}]}]
+    job = _processed_job(formats, publish_topic="/image")
+    file_message, dispatch_message = create_output_messages(job, ["/out/overview.tif"])
+    assert dispatch_message == {"topic": "/image", "type": "dispatch",
+                                "data": {"file_mda": file_message["data"], "source": "/out/overview.tif",
+                                         "target": "ftp://ftp.example.com/upload/Europe.tif"}}

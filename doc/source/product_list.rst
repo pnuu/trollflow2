@@ -39,7 +39,8 @@ Example
   use_tmp_file: True
   # For temporary storage of files for certain writers and S3 storage
   # staging_zone: /path/to/local/directory/
-  # `variant` is given to satpy_cli with `--mda variant=...`
+  # `variant` is from the message being processed
+  publish_topic: "/image/{areaname}/{productname}"
   metadata_aliases:
     variant:
       EARS: regional
@@ -117,7 +118,7 @@ list is migrated as follows:
 
 1. Write a product list for every area under ``product_list: areas:``.
    Move the items under ``product_list`` to the top level, except
-   ``areas``, ``subscribe_topics`` and ``publish_topic``.  Then move the
+   ``areas`` and ``subscribe_topics``.  Then move the
    items of the area to the top level too, overriding the shared settings,
    with the area name as ``area``.  The nameless area ``null:`` becomes
    ``area: null``.  ``workers``, ``dask_distributed`` and
@@ -126,16 +127,11 @@ list is migrated as follows:
    parallel with the others, so there is nothing to prioritise.  An area
    with a high priority can be given more ``workers`` in its pytroll-runner
    configuration.
-3. Remove the ``FilePublisher`` worker, and ``extra_metadata`` and
-   ``dispatch`` from the formats.  Publishing is done by pytroll-runner,
-   with ``static_metadata`` for the extra metadata.  For dispatching, use
-   for example the dispatcher of
-   `Trollmoves <https://github.com/pytroll/trollmoves/>`_, triggered by the
-   published messages.
+3. Remove the ``FilePublisher`` worker.  The messages it published are
+   written by ``satpy_cli`` and published by pytroll-runner, so
+   ``publish_topic``, ``extra_metadata`` and ``dispatch`` keep working.
 4. Write a pytroll-runner configuration for every product list, see
    :doc:`launcher` and ``examples/runner.yaml``.  The ``subscribe_topics``
-   become the ``topics`` of ``subscriber_config``, and ``publish_topic``
-   the ``topic`` of ``publisher_config``.  The publish topic can't depend
-   on the product.  Give the message metadata used in the product list,
-   such as in ``fname_pattern`` or by the ``check_metadata`` and
-   ``metadata_alias`` plugins, with ``--mda KEY={key}`` in the command.
+   become the ``topics`` of ``subscriber_config``, and the
+   ``publisher_settings`` of ``publisher_config`` replace the settings of
+   ``FilePublisher``.

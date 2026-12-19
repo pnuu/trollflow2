@@ -1,5 +1,5 @@
-# pytroll-runner runs satpy_cli on the files of every message from the
-# gatherer, and publishes the produced images.
+# pytroll-runner runs satpy_cli on every message from the gatherer, and
+# publishes the messages about the produced images.
 subscriber_config:
   topics:
     - /collection/noaa-19/avhrr
@@ -8,19 +8,14 @@ subscriber_config:
     - /collection/metop-c/avhrr
 
 script:
-  # The metadata needed before the data are loaded, by `check_metadata` and
-  # `covers`, are given from the message.  The times are taken from the data.
-  command: >-
-    /opt/conda/bin/satpy_cli -p /mnt/config/trollflow2_ears_avhrr.yaml
-    --mda platform_name={platform_name}
-    --mda sensor={sensor}
-    --mda collection_area_id={collection_area_id}
+  # The whole message is given to satpy_cli, so the metadata needed before
+  # the data are loaded, by `check_metadata` and `covers`, are available.
+  command: /opt/conda/bin/satpy_cli -p /mnt/config/trollflow2_ears_avhrr.yaml --message -
+  message: stdin
 
 publisher_config:
-  output_files_log_regex: "Written output file : (.*)"
+  output_messages_log_regex: "Output message : (.*)"
   topic: /image/avhrr
-  static_metadata:
-    area: eurol
   publisher_settings:
     name: trollflow2
     port: 0

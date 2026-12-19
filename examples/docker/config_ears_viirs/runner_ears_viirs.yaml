@@ -1,0 +1,19 @@
+# pytroll-runner runs satpy_cli on every collection message from the
+# gatherer, and publishes the messages about the produced images.
+subscriber_config:
+  topics:
+    - /collection/noaa-20/viirs
+    - /collection/s-npp/viirs
+
+script:
+  command: /opt/conda/bin/satpy_cli -p /mnt/config/trollflow2_ears_viirs.yaml --message -
+  message: stdin
+
+publisher_config:
+  output_messages_log_regex: "Output message : (.*)"
+  topic: /image/viirs
+  publisher_settings:
+    name: trollflow2
+    port: 0
+    nameservers:
+      - localhost

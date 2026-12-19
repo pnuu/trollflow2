@@ -31,5 +31,5 @@ runner_seviri_hrit.yaml and runner_logging.yaml
 -----------------------------------------------
 
 Configuration file for pytroll-runner, which runs trollflow2 (satpy_cli)
-on the files of each message from segment_gatherer and publishes the
+on each message from segment_gatherer and publishes the
 produced images, and logging config for it.

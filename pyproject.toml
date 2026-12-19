@@ -28,8 +28,11 @@ classifiers = [
 dependencies = [
     "dpath>=2.1.0",
     "pyorbital",
-    # Runs satpy_cli on the files of incoming messages and publishes the produced files
-    "pytroll-runner>=0.3",
+    # For reading the message to process
+    "posttroll>=1.10.0",
+    # Runs satpy_cli on incoming messages and publishes the produced files. Needs the features listed in
+    # doc/source/launcher.rst, which no release has yet
+    "pytroll-runner",
     "pyyaml",
     "satpy>=0.32.0",
     "trollsift",
@@ -44,7 +47,6 @@ Homepage = "https://github.com/pytroll/trollflow2"
 [dependency-groups]
 test = [
     "pytest>=8.3.5",
-    "posttroll>=1.10.0",
     "rasterio>=1.4.3",
     "pytroll-schedule",
     "s3fs>=2025.9.0",

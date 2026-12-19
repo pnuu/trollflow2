@@ -1,18 +1,16 @@
-# pytroll-runner runs satpy_cli on the files of every message from
-# segment_gatherer, and publishes the produced images.
+# pytroll-runner runs satpy_cli on every message from segment_gatherer, and
+# publishes the messages about the produced images.
 subscriber_config:
   topics:
     - /dataset/seviri_hrit
 
 script:
-  # The start time and the platform name are taken from the data
-  command: /opt/conda/bin/satpy_cli -p /mnt/config/trollflow2_seviri_hrit.yaml
+  command: /opt/conda/bin/satpy_cli -p /mnt/config/trollflow2_seviri_hrit.yaml --message -
+  message: stdin
 
 publisher_config:
-  output_files_log_regex: "Written output file : (.*)"
+  output_messages_log_regex: "Output message : (.*)"
   topic: /image/seviri_hrit
-  static_metadata:
-    area: euro4
   publisher_settings:
     name: trollflow2
     port: 0

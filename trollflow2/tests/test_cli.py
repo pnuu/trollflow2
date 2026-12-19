@@ -1,14 +1,18 @@
 """Tests for the CLI."""
 
+import io
 import json
 import os
+import subprocess
+import sys
 from datetime import datetime
 from unittest import mock
 
 import pytest
+from posttroll.message import Message
 from trollsift import compose
 
-from trollflow2.cli import WRITTEN_FILE_PREFIX, cli, parse_args
+from trollflow2.cli import OUTPUT_MESSAGE_PREFIX, cli, parse_args
 from trollflow2.tests.test_launcher import pnuus_log_config
 
 yaml_test_noop = """
@@ -206,11 +210,21 @@ def test_arg_parsing_bad_mda_items(item):
 
 def test_cli_mda_items_override_metadata(product_list_filename):
     """Test that the metadata items override the JSON metadata."""
-    with mock.patch("trollflow2.cli.process_files") as process_files:
+    with mock.patch("trollflow2.cli.process_files", return_value=_job_with_files([])) as process_files:
         cli(["-p", product_list_filename, "-m", json.dumps({"platform_name": "sat1", "orbit_number": 1}),
              "--mda", "orbit_number=2", "file1"])
     process_files.assert_called_once_with(["file1"], {"platform_name": "sat1", "orbit_number": 2},
                                           product_list_filename, mock.ANY)
+
+
+def _job_with_files(filenames, **input_mda):
+    """Create a processed job, with a product saved to each of *filenames*."""
+    products = {f"product{i}": {"productname": f"name{i}",
+                                "formats": [{"format": "tif", "writer": "geotiff", "filename": filename}]}
+                for i, filename in enumerate(filenames)}
+    return {"input_mda": input_mda,
+            "product_list": {"product_list": {"publish_topic": "/image/{area}/{productname}",
+                                              "areas": {"euro4": {"products": products}}}}}
 
 
 @pytest.mark.parametrize(("contents", "exit_code"), [("zucchini", 0), ("", 1), (None, 1)])
@@ -222,80 +236,114 @@ def test_cli_exit_code_tells_if_files_were_produced_nominally(tmp_path, product_
 
     def fake_process_files(files, mda, product_list, produced_files):
         produced_files.put(os.fspath(produced_file))
+        return _job_with_files([os.fspath(produced_file)])
 
     with mock.patch("trollflow2.cli.process_files", new=fake_process_files):
         assert cli(["-p", product_list_filename, "file1"]) == exit_code
 
 
-def test_cli_prints_the_files_produced_nominally(tmp_path, product_list_filename, capsys):
-    """Test that the files produced nominally are printed, for pytroll-runner to find them."""
+def test_cli_prints_messages_about_the_files_produced_nominally(tmp_path, product_list_filename, capsys):
+    """Test that messages about the files produced nominally are printed, for pytroll-runner to publish them."""
     good_file = tmp_path / "good.tif"
     good_file.write_text("zucchini")
     empty_file = tmp_path / "empty.tif"
     empty_file.write_text("")
+    start_time = datetime(2022, 2, 2, 11, 22)
 
     def fake_process_files(files, mda, product_list, produced_files):
         produced_files.put(os.fspath(good_file))
         produced_files.put(os.fspath(empty_file))
+        return _job_with_files([os.fspath(good_file), os.fspath(empty_file)], start_time=start_time)
 
     with mock.patch("trollflow2.cli.process_files", new=fake_process_files):
         assert cli(["-p", product_list_filename, "file1"]) == 1
-    assert capsys.readouterr().out.splitlines() == [WRITTEN_FILE_PREFIX + os.fspath(good_file)]
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1
+    assert lines[0].startswith(OUTPUT_MESSAGE_PREFIX)
+    message = json.loads(lines[0].removeprefix(OUTPUT_MESSAGE_PREFIX))
+    assert message == {"topic": "/image/euro4/name0", "type": "file",
+                       "data": {"uri": os.fspath(good_file), "uid": "good.tif", "product": "product0",
+                                "productname": "name0", "area": "euro4", "format": "tif",
+                                "start_time": start_time.isoformat()}}
+
+
+def test_cli_uses_files_and_metadata_from_message_on_stdin(product_list_filename, monkeypatch):
+    """Test that the files and the metadata are taken from the message given on stdin, also collections."""
+    mda = {"platform_name": "sat1", "start_time": datetime(2022, 2, 2, 11, 22),
+           "collection": [{"dataset": [{"uri": "/data/file1"}]}, {"dataset": [{"uri": "/data/file2"}]}]}
+    monkeypatch.setattr("sys.stdin", io.StringIO(str(Message("/topic", "collection", mda)) + "\n"))
+    with mock.patch("trollflow2.cli.process_files", return_value=_job_with_files([])) as process_files:
+        cli(["-p", product_list_filename, "--message", "-", "--mda", "platform_name=sat2"])
+    process_files.assert_called_once_with(["/data/file1", "/data/file2"], {**mda, "platform_name": "sat2"},
+                                          product_list_filename, mock.ANY)
+
+
+def test_cli_uses_files_and_metadata_from_message_file(product_list_filename, tmp_path):
+    """Test that the files and the metadata are taken from a message file."""
+    mda = {"uri": "/data/file1", "uid": "file1", "orbit_number": 12345}
+    message_file = tmp_path / "message.txt"
+    message_file.write_text(str(Message("/topic", "file", mda)))
+    with mock.patch("trollflow2.cli.process_files", return_value=_job_with_files([])) as process_files:
+        cli(["-p", product_list_filename, "--message", os.fspath(message_file)])
+    process_files.assert_called_once_with(["/data/file1"], mda, product_list_filename, mock.ANY)
+
+
+def test_cli_refuses_files_with_a_message(product_list_filename):
+    """Test that input files can't be given together with a message."""
+    with pytest.raises(ValueError, match="together with a message"):
+        cli(["-p", product_list_filename, "--message", "-", "/data/file1"])
+
+
+def test_cli_creates_fsspec_files_from_message(product_list_filename, monkeypatch):
+    """Test that the input files are opened with fsspec when the message has a filesystem."""
+    filesystem = {"cls": "fsspec.implementations.local.LocalFileSystem", "protocol": "file", "args": []}
+    mda = {"dataset": [{"uri": "file:///data/file1", "uid": "file1", "path": "/data/file1",
+                        "filesystem": filesystem}]}
+    monkeypatch.setattr("sys.stdin", io.StringIO(str(Message("/topic", "dataset", mda))))
+    with mock.patch("trollflow2.cli.process_files", return_value=_job_with_files([])) as process_files:
+        cli(["-p", product_list_filename, "--message", "-"])
+    files = process_files.call_args[0][0]
+    assert len(files) == 1
+    assert not isinstance(files[0], str)
+    assert os.fspath(files[0]) == "/data/file1"
 
 
 def test_cli_dumps_tracebacks_on_sigusr1(product_list_filename):
     """Test that the tracebacks are dumped when receiving SIGUSR1."""
     import signal
-    with (mock.patch("trollflow2.cli.process_files"),
+    with (mock.patch("trollflow2.cli.process_files", return_value=_job_with_files([])),
           mock.patch("trollflow2.cli.faulthandler.register") as register):
         cli(["-p", product_list_filename, "file1"])
     register.assert_called_once_with(signal.SIGUSR1, all_threads=True)
 
 
-def test_pytroll_runner_publishes_the_produced_files(tmp_path):
-    """Test running satpy_cli with pytroll-runner, which publishes the files satpy_cli reports."""
-    import sys
-
-    from posttroll.message import Message
-    from posttroll.testing import patched_publisher
-    from pytroll_runner import run_and_publish
-
+def test_satpy_cli_processes_the_message_from_stdin(tmp_path):
+    """Test running satpy_cli on a message on stdin, as pytroll-runner does, and reading the messages it prints."""
     start_time = datetime(2022, 2, 2, 11, 22)
     attrs = dict(start_time=start_time, platform_name="sat1", sensor="nose", end_time=datetime(2022, 2, 2, 11, 23))
     data_filename = create_cf_data_file(attrs, tmp_path)
     output_file_pattern = "{start_time:%Y%m%d_%H%M}_{platform_name}_{orbit_number:05d}_{product}.{format}"
     product_list_filename = tmp_path / "product_list.yaml"
-    product_list_filename.write_text(yaml_test_load_save.format(file_pattern=output_file_pattern,
-                                                                output_dir=tmp_path))
-    runner_config = tmp_path / "runner.yaml"
-    runner_config.write_text(f"""
-script:
-  command: {sys.executable} -m trollflow2.cli -p {product_list_filename} --mda orbit_number={{orbit_number}}
-subscriber_config: {{}}
-publisher_config:
-  output_files_log_regex: "{WRITTEN_FILE_PREFIX}(.*)"
-  topic: /image/satproj
-  static_metadata:
-    area: satproj
-  publisher_settings:
-    nameservers: false
-    port: 40000
-""")
+    product_list_filename.write_text(
+        yaml_test_load_save.format(file_pattern=output_file_pattern, output_dir=tmp_path) +
+        'publish_topic: "/image/{platform_name}/{product}"\n')
     # No platform name in the message, it's taken from the data
     msg = Message("/segment", "file", {"uri": data_filename, "uid": os.path.basename(data_filename),
                                        "orbit_number": 123})
-    message_file = tmp_path / "messages.txt"
-    message_file.write_text(str(msg) + "\n")
 
-    with patched_publisher() as published:
-        run_and_publish(runner_config, os.fspath(message_file))
+    proc = subprocess.run([sys.executable, "-m", "trollflow2.cli", "-p", os.fspath(product_list_filename),  # noqa: S603
+                           "--message", "-"],
+                          input=str(msg), text=True, capture_output=True, check=False)
 
+    assert proc.returncode == 0, proc.stderr
     expected_filename = os.fspath(tmp_path / "20220202_1122_sat1_00123_chanel_5.tif")
     assert os.path.exists(expected_filename)
-    assert len(published) == 1
-    published_msg = Message(rawstr=published[0])
-    assert published_msg.subject == "/image/satproj"
-    assert published_msg.type == "file"
-    assert published_msg.data["uri"] == expected_filename
-    assert published_msg.data["orbit_number"] == 123
-    assert published_msg.data["area"] == "satproj"
+    lines = [line for line in proc.stdout.splitlines() if line.startswith(OUTPUT_MESSAGE_PREFIX)]
+    assert len(lines) == 1
+    message = json.loads(lines[0].removeprefix(OUTPUT_MESSAGE_PREFIX))
+    assert message["topic"] == "/image/sat1/chanel_5"
+    assert message["type"] == "file"
+    assert message["data"]["uri"] == expected_filename
+    assert message["data"]["orbit_number"] == 123
+    assert message["data"]["platform_name"] == "sat1"
+    assert message["data"]["area"] == "None"

@@ -32,5 +32,12 @@ received by trollflow2.
 trollflow2_ears_viirs.yaml
 --------------------------
 
-Definition of the products to be generated: composites, target areas,
+Definition of the products to be generated: composites, target area,
 file formats, filename patterns.
+
+runner_ears_viirs.yaml and runner_logging.yaml
+----------------------------------------------
+
+Configuration file for pytroll-runner, which runs trollflow2 (satpy_cli)
+on each collection message from the gatherer and publishes the messages
+about the produced images, and logging config for it.

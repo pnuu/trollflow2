@@ -1,0 +1,16 @@
+# Logging for pytroll-runner.  The output of satpy_cli is logged at DEBUG
+# level on the "pytroll-runner" logger.
+version: 1
+formatters:
+  fmt:
+    format: '[%(asctime)s %(levelname)-8s %(name)s] %(message)s'
+handlers:
+  console:
+    class: logging.StreamHandler
+    formatter: fmt
+root:
+  level: INFO
+  handlers: [console]
+loggers:
+  pytroll-runner:
+    level: DEBUG

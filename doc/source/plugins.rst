@@ -45,13 +45,14 @@ Satpy versions, users must set the ``$SATPY_CONFIG_PATH`` environment variable.
 
 This plugin needs to be defined before data are accessed in any way.
 
-The input metadata, used for example in the file names, is given to
-``satpy_cli`` with the ``--mda KEY=VALUE`` and ``-m`` options, see
-:doc:`launcher`.  This plugin adds ``start_time``, ``end_time`` and
+The input metadata, used for example in the file names, are the metadata of
+the message being processed, and those given to ``satpy_cli`` with the
+``--mda KEY=VALUE`` and ``-m`` options, see :doc:`launcher`.  This plugin adds ``start_time``, ``end_time`` and
 ``sensor`` from the scene to it, unless they are already given.
 ``load_composites`` likewise adds ``platform_name`` from the loaded data.
 Plugins run before the composites are loaded, such as ``covers`` and
-``check_sunlight_coverage``, need ``platform_name`` to be given.
+``check_sunlight_coverage``, need ``platform_name`` to be in the message or
+to be given.
 
 Dataset/composite loading
 *************************
@@ -174,9 +175,13 @@ necessary until a `bug in XArray NetCDF4
 Messaging for saved datasets
 ****************************
 
-Trollflow2 doesn't publish messages itself.  ``satpy_cli`` prints a
-``Written output file : <filename>`` line for every file produced
-nominally, and ``pytroll-runner`` publishes them, see :doc:`launcher`.
+Trollflow2 doesn't publish messages itself.  ``satpy_cli`` writes a
+message about every file produced nominally, with the topic composed from
+``publish_topic``, and ``pytroll-runner`` publishes them, see
+:doc:`launcher`.  The ``extra_metadata`` of a format are added to the
+message, and a ``dispatch`` message is written for every item in the
+``dispatch`` of a format, for example for the dispatcher of
+`Trollmoves <https://github.com/pytroll/trollmoves/>`_.
 
 Auxiliary plugins
 +++++++++++++++++

@@ -23,9 +23,10 @@
 """The launcher module.
 
 This module reads a product list, turns it and a set of input files into a
-job, and runs the configured workers on it. Listening to messages, starting
-a separate process for each of them and publishing the produced files is
-left to `pytroll-runner`, which runs `satpy_cli` for each message.
+job, runs the configured workers on it, and creates the messages about the
+produced files. Listening to messages, starting a separate process for each
+of them and publishing the created messages is left to `pytroll-runner`,
+which runs `satpy_cli` for each message.
 """
 
 import ast
@@ -39,12 +40,13 @@ import traceback
 from contextlib import suppress
 from datetime import datetime
 from queue import Empty
-from urllib.parse import urlsplit
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 import yaml
+from trollsift import compose
 from yaml import SafeLoader, UnsafeLoader
 
-from trollflow2.dict_tools import DEFAULT_FORMATS, plist_iter
+from trollflow2.dict_tools import DEFAULT_FORMATS, gen_dict_extract, plist_iter
 from trollflow2.plugins import AbortProcessing
 
 logger = logging.getLogger(__name__)
@@ -120,6 +122,88 @@ def _check_local_file(saved_file):
     return False
 
 
+def extract_filenames(mda):
+    """Extract the filenames from message metadata *mda*.
+
+    If the metadata contains a `filesystem` item, use fsspec to decode it.
+    """
+    filesystems = list(gen_dict_extract(mda, 'filesystem'))
+    if filesystems:
+        filenames = [filename for filename in gen_dict_extract(mda, 'path')]
+        if not filenames:
+            filenames = [filename for filename in gen_dict_extract(mda, 'uid')]
+        to_open = _create_fs_files(filenames, filesystems)
+    else:
+        to_open = [uri for uri in gen_dict_extract(mda, 'uri')]
+
+    return to_open
+
+
+def _create_fs_files(filenames, filesystems):
+    """Create FSFile instances when filesystem is provided."""
+    import json
+
+    from fsspec.spec import AbstractFileSystem
+    from satpy.readers import FSFile
+    fsfiles = [FSFile(filename, AbstractFileSystem.from_json(json.dumps(filesystem)))
+               for filename, filesystem in zip(filenames, filesystems)]
+    return fsfiles
+
+
+def create_output_messages(job, nominal_files):
+    """Create the messages about the *nominal_files* produced in *job*.
+
+    A `file` message is created for every produced file, and a `dispatch`
+    message for every item in the ``dispatch`` of its format. The topic is
+    composed from ``publish_topic``, and is None if it isn't configured.
+
+    Returns:
+        A list of messages, as dictionaries with the items ``topic``, ``type``
+        and ``data``.
+    """
+    mda = job['input_mda'].copy()
+    mda.pop('dataset', None)
+    mda.pop('collection', None)
+    nominal_files = set(nominal_files)
+    messages = []
+    for fmat, fmat_config in plist_iter(job['product_list']['product_list'], mda):
+        if fmat.get('filename') not in nominal_files:
+            continue
+        file_mda = _create_file_metadata(fmat, mda)
+        topic = compose(fmat['publish_topic'], fmat) if 'publish_topic' in fmat else None
+        messages.append({'topic': topic, 'type': 'file', 'data': file_mda})
+        for dispatch_item in fmat_config.get('dispatch', []):
+            messages.append({'topic': topic, 'type': 'dispatch',
+                             'data': {'file_mda': file_mda,
+                                      'source': fmat_config['filename'],
+                                      'target': _create_dispatch_uri(dispatch_item, fmat)}})
+    return messages
+
+
+def _create_file_metadata(fmat, mda):
+    """Create the metadata of the message about the file produced for *fmat*."""
+    file_mda = mda.copy()
+    file_mda.update(fmat.get('extra_metadata', {}))
+    if urlparse(fmat['filename']).scheme != '':
+        file_mda['uri'] = fmat['filename']
+    else:
+        file_mda['uri'] = os.path.abspath(fmat['filename'])
+    file_mda['uid'] = os.path.basename(fmat['filename'])
+    file_mda['product'] = fmat['product']
+    file_mda['area'] = fmat['area']
+    for key in ['productname', 'areaname', 'format', 'area_coverage_percent', 'area_sunlight_coverage_percent']:
+        if key in fmat:
+            file_mda[key] = fmat[key]
+    return file_mda
+
+
+def _create_dispatch_uri(ditem, fmat):
+    """Create a uri from dispatch info."""
+    path = compose(ditem['path'], fmat)
+    netloc = ditem.get('hostname', '')
+    return urlunsplit((ditem.get('scheme', ''), netloc, path, '', ''))
+
+
 def create_job(input_filenames, config, input_mda, produced_files):
     """Create the job the workers are run on."""
     _give_every_product_its_own_formats(config['product_list'])
@@ -192,13 +276,20 @@ def get_dask_distributed_client(config):
 
 
 def process_files(input_filenames, input_mda, prod_list, produced_files):
-    """Process files."""
+    """Process files.
+
+    Returns:
+        The processed job, without the scenes.
+    """
     config = read_config(prod_list, Loader=UnsafeLoader)
     client = get_dask_distributed_client(config)
     try:
         config = expand(config)
         job = create_job(input_filenames, config, input_mda, produced_files)
         process_job(config["workers"], job)
+        job.pop("scene", None)
+        job.pop("resampled_scenes", None)
+        return job
     except Exception:
         logger.exception("Process crashed")
         if "crash_handlers" in config:
