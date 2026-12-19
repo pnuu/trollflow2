@@ -1,5 +1,6 @@
 """Tests for the CLI."""
 
+import io
 import json
 import os
 from datetime import datetime
@@ -8,8 +9,9 @@ from unittest import mock
 import pytest
 from trollsift import compose
 
-from trollflow2.cli import (cli, decode_message_data,
-                            encode_message_data, parse_args)
+from posttroll.message import Message
+
+from trollflow2.cli import cli, parse_args
 from trollflow2.tests.test_launcher import pnuus_log_config
 
 yaml_test_noop = """
@@ -198,31 +200,40 @@ def datetime_encoder(obj):
         raise TypeError(repr(obj) + " is not JSON serializable")
 
 
-def test_message_data_round_trip():
-    """Test that message data survives encoding, as a single command line argument."""
-    mda = {"platform_name": "sat1", "start_time": datetime(2022, 2, 2, 11, 22),
-           "dataset": [{"uri": "/data/file 1", "uid": "file 1"}], "orbit_number": 12345}
-    encoded = encode_message_data(mda)
-    assert not any(char.isspace() or char in "{}" for char in encoded)
-    assert decode_message_data(encoded) == mda
-
-
-def test_cli_uses_files_and_metadata_from_message_data(product_list_filename):
-    """Test that the files and the metadata are taken from the message data, ignoring the files given."""
+def test_cli_uses_files_and_metadata_from_message_on_stdin(product_list_filename, monkeypatch):
+    """Test that the files and the metadata are taken from the message given on stdin."""
     mda = {"platform_name": "sat1", "start_time": datetime(2022, 2, 2, 11, 22),
            "dataset": [{"uri": "/data/file1"}, {"uri": "/data/file2"}]}
+    monkeypatch.setattr("sys.stdin", io.StringIO(str(Message("/topic", "dataset", mda)) + "\n"))
     with mock.patch("trollflow2.cli.process_files") as process_files:
-        cli(["-p", product_list_filename, "--message-data", encode_message_data(mda), "/data/ignored"])
+        cli(["-p", product_list_filename, "--message", "-"])
     process_files.assert_called_once_with(["/data/file1", "/data/file2"], mda, product_list_filename, mock.ANY)
 
 
-def test_cli_creates_fsspec_files_from_message_data(product_list_filename):
-    """Test that the input files are opened with fsspec when the message data has a filesystem."""
+def test_cli_uses_files_and_metadata_from_message_file(product_list_filename, tmp_path):
+    """Test that the files and the metadata are taken from a message file."""
+    mda = {"uri": "/data/file1", "uid": "file1", "orbit_number": 12345}
+    message_file = tmp_path / "message.txt"
+    message_file.write_text(str(Message("/topic", "file", mda)))
+    with mock.patch("trollflow2.cli.process_files") as process_files:
+        cli(["-p", product_list_filename, "--message", os.fspath(message_file)])
+    process_files.assert_called_once_with(["/data/file1"], mda, product_list_filename, mock.ANY)
+
+
+def test_cli_refuses_files_with_a_message(product_list_filename):
+    """Test that input files can't be given together with a message."""
+    with pytest.raises(ValueError, match="together with a message"):
+        cli(["-p", product_list_filename, "--message", "-", "/data/file1"])
+
+
+def test_cli_creates_fsspec_files_from_message(product_list_filename, monkeypatch):
+    """Test that the input files are opened with fsspec when the message has a filesystem."""
     filesystem = {"cls": "fsspec.implementations.local.LocalFileSystem", "protocol": "file", "args": []}
     mda = {"dataset": [{"uri": "file:///data/file1", "uid": "file1", "path": "/data/file1",
                         "filesystem": filesystem}]}
+    monkeypatch.setattr("sys.stdin", io.StringIO(str(Message("/topic", "dataset", mda))))
     with mock.patch("trollflow2.cli.process_files") as process_files:
-        cli(["-p", product_list_filename, "--message-data", encode_message_data(mda)])
+        cli(["-p", product_list_filename, "--message", "-"])
     files = process_files.call_args[0][0]
     assert len(files) == 1
     assert not isinstance(files[0], str)

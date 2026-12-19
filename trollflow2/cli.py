@@ -1,7 +1,6 @@
 """Trollflow2 command line interface."""
 
 import argparse
-import base64
 import contextlib
 import faulthandler
 import json
@@ -13,6 +12,7 @@ from queue import Queue
 
 import dask.diagnostics
 import yaml
+from posttroll.message import Message
 
 from trollflow2.launcher import check_results, extract_filenames, process_files
 from trollflow2.logging import logging_on
@@ -34,10 +34,10 @@ def parse_args(args=None):
     parser.add_argument("-m", "--metadata",
                         help="Metadata (json) to pass on",
                         type=str, required=False, default="{}")
-    parser.add_argument("--message-data",
-                        help="Data of the Posttroll message that triggered the processing, as base64 encoded JSON. "
-                             "When given, the input files and the metadata are read from it, and the files given on "
-                             "the command line are ignored. Used by satpy_launcher.py.",
+    parser.add_argument("--message",
+                        help="File with the Posttroll message to process, or - to read it from the standard input, "
+                             "as pytroll-runner gives it. The input files and the metadata are read from the "
+                             "message, so no files can be given on the command line.",
                         type=str, required=False, default=None)
     parser.add_argument("-c", "--log-config",
                         help="Log config file (yaml) to use",
@@ -60,6 +60,8 @@ def cli(args=None):
         The exit code: 0 if all the files were produced nominally, 1 otherwise.
     """
     args = parse_args(args)
+    if args.message is not None and args.files:
+        raise ValueError("Input files can't be given together with a message.")
 
     log_config = _read_log_config(args)
     _dump_tracebacks_on_sigusr1()
@@ -91,30 +93,20 @@ def _dump_tracebacks_on_sigusr1():
 
 def _get_files_and_metadata(args):
     """Get the input files and metadata from the parsed command line arguments."""
-    if args.message_data is None:
+    if args.message is None:
         return args.files, json.loads(args.metadata, object_hook=datetime_decoder)
-    mda = decode_message_data(args.message_data)
-    return extract_filenames(mda), mda
+    msg = read_message(args.message)
+    return extract_filenames(msg.data), msg.data
 
 
-def encode_message_data(mda):
-    """Encode message data so that it can be passed safely as a single command line argument."""
-    as_json = json.dumps(mda, default=_datetime_encoder)
-    return base64.urlsafe_b64encode(as_json.encode()).decode()
-
-
-def decode_message_data(encoded):
-    """Decode message data encoded with `encode_message_data`."""
-    as_json = base64.urlsafe_b64decode(encoded.encode()).decode()
-    return json.loads(as_json, object_hook=datetime_decoder)
-
-
-def _datetime_encoder(obj):
-    """Encode datetimes into iso format."""
-    try:
-        return obj.isoformat()
-    except AttributeError:
-        raise TypeError(repr(obj) + " is not JSON serializable")
+def read_message(fname):
+    """Read a Posttroll message from the file *fname*, or from the standard input if *fname* is ``-``."""
+    if fname == "-":
+        rawstr = sys.stdin.read()
+    else:
+        with open(fname) as fd:
+            rawstr = fd.read()
+    return Message.from_string(rawstr.strip())
 
 
 def _read_log_config(args):

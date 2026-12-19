@@ -29,8 +29,8 @@ dependencies = [
     "dpath>=2.1.0",
     "posttroll>=1.10.0",
     "pyorbital",
-    # The launcher uses run_on_messages(), which is not a documented API, so stay within a minor version
-    "pytroll-runner>=0.3,<0.4",
+    # Needs the pytroll-runner features listed in doc/source/launcher.rst, which no release has yet
+    "pytroll-runner",
     "pyyaml",
     "satpy>=0.32.0",
     "trollsift",
