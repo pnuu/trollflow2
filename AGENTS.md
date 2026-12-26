@@ -17,15 +17,15 @@ pytest trollflow2/tests/test_config.py
 pytest trollflow2/tests/test_saving.py::test_save_datasets
 ```
 
-Lint (ruff is configured in `pyproject.toml`; line length 120; pre-commit also runs isort):
+Lint (ruff is the sole linter, configured in `pyproject.toml`, including import sorting; line length 120):
 
 ```
 ruff check .
 ```
 
-Pre-commit hooks (ruff + trailing-whitespace + end-of-file-fixer + isort) run via `pre-commit run --all-files`.
+Pre-commit hooks (ruff + trailing-whitespace + end-of-file-fixer) run via `pre-commit run --all-files`.
 
-The CI environment is a conda env built from `continuous_integration/environment.yaml`; install for editable dev with `pip install --no-deps -e .` after the conda env is active. Python 3.12+ is required (declared in `pyproject.toml`), CI tests 3.12/3.13/3.14.
+The CI environment is a conda env built from `continuous_integration/environment.yaml`; install for editable dev with `pip install --no-deps -e .` after the conda env is active. Python 3.12+ is required (declared in `pyproject.toml`), CI tests 3.12/3.13/3.14, and 3.14 again with the unstable dependencies (allowed to fail).
 
 ## Entry point
 
@@ -49,5 +49,4 @@ The audit of the previous implementation is in `specs/` (untracked); the rewrite
 
 - Tests live in `trollflow2/tests/`, one file per module. `conftest.py` has a small lon/lat `area_def`, a two-dataset `scene` and a `cf_file` for the `satpy_cf_nc` reader; `utils.make_product_list` builds product lists from YAML snippets.
 - `test_cli.py` has a full chain run on a CF file and an end-to-end run through `pytroll_runner.run_and_publish` with `posttroll.testing.patched_publisher`, spawning `python -m trollflow2.cli`.
-- Ruff is configured to allow `assert` in tests (`per-file-ignores` in `pyproject.toml`).
 - The test env needs `pytroll-schedule`, `s3fs`, `netcdf4`, `rasterio`, `pytroll-runner` and `posttroll` in addition to the runtime deps.

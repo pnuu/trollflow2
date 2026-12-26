@@ -6,14 +6,15 @@ dependencies:
   - pytest
   - pytest-cov
   - pyyaml
-  - dpath>=2.1.0
   - trollsift
   - numpy
-  - satpy>=0.32.0
-  - universal_pathlib
+  - satpy>=0.58.0
   - rasterio
+  - netcdf4
+  - s3fs
   - pyorbital
   - pip
   - pip:
     - posttroll
+    - pytroll-runner
     - pytroll-schedule

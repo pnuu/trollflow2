@@ -28,8 +28,13 @@ The settings a worker reads from the product list are declared with
 
 from trollflow2.job import AbortProcessing
 from trollflow2.plugins.core import aggregate, create_scene, load_composites, resample
-from trollflow2.plugins.filters import (check_metadata, check_sunlight_coverage, check_valid_data_fraction, covers,
-                                        metadata_alias)
+from trollflow2.plugins.filters import (
+                                        check_metadata,
+                                        check_sunlight_coverage,
+                                        check_valid_data_fraction,
+                                        covers,
+                                        metadata_alias,
+)
 from trollflow2.plugins.saving import save_datasets
 
 __all__ = ["AbortProcessing", "aggregate", "check_metadata", "check_sunlight_coverage", "check_valid_data_fraction",

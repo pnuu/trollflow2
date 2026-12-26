@@ -7,8 +7,13 @@ import numpy as np
 import pytest
 
 from trollflow2.job import AbortProcessing, Job
-from trollflow2.plugins import (check_metadata, check_sunlight_coverage, check_valid_data_fraction, covers,
-                                metadata_alias)
+from trollflow2.plugins import (
+    check_metadata,
+    check_sunlight_coverage,
+    check_valid_data_fraction,
+    covers,
+    metadata_alias,
+)
 from trollflow2.schema import ProductListError
 from trollflow2.tests.utils import make_product_list
 

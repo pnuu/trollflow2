@@ -16,4 +16,13 @@
 
 from trollflow2.job import AbortProcessing, Job, run_workers
 
-__all__ = ["AbortProcessing", "Job", "run_workers"]
+try:
+    from trollflow2._version import version as __version__
+except ImportError:  # not built, eg. a plain source checkout
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        __version__ = version(__name__)
+    except PackageNotFoundError:
+        __version__ = "unknown"
+
+__all__ = ["AbortProcessing", "Job", "__version__", "run_workers"]
