@@ -1,96 +1,78 @@
-"""Trollflow2 command line interface."""
+# Copyright (c) 2019-2026 Pytroll developers
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>
+"""The ``satpy_cli`` command: run a product list on a set of files.
+
+For every file produced nominally, a line starting with
+:data:`WRITTEN_FILE_PREFIX` is printed to stdout, so that pytroll-runner can
+publish the files with ``output_files_log_regex: "Written output file : (.*)"``.
+"""
 
 import argparse
-import contextlib
-import json
 import logging
-from datetime import datetime
-from queue import Queue
+import sys
+import time
 
-import dask.diagnostics
-import yaml
-
-from trollflow2.launcher import logging_on, process_files
+from trollflow2.config import load_product_list
+from trollflow2.job import Job, run_workers
+from trollflow2.logging import read_log_config, setup_logging
+from trollflow2.results import check_results
+from trollflow2.schema import ProductListError
 
 logger = logging.getLogger(__name__)
+#: The prefix of the lines telling the files produced nominally
+WRITTEN_FILE_PREFIX = "Written output file : "
 
 
 def parse_args(args=None):
-    """Parse commandline arguments."""
-    parser = argparse.ArgumentParser(
-        description='Launch trollflow2 processing with Satpy on the provides files then quit.')
-    parser.add_argument("files", nargs='*',
-                        help="Data files to run on",
-                        type=str)
-    parser.add_argument("-p", "--product-list",
-                        help="The yaml file with the product list",
-                        type=str,
-                        required=True)
-    parser.add_argument("-m", "--metadata",
-                        help="Metadata (json) to pass on",
-                        type=str, required=False, default="{}")
-    parser.add_argument("-c", "--log-config",
-                        help="Log config file (yaml) to use",
-                        type=str, required=False, default=None)
-    parser.add_argument("--dask-profiler",
-                        help="Run dask profiler and visualize as bokeh plot, "
-                             "write to file.",
-                        type=str, required=False, default=None)
-    parser.add_argument("--dask-resource-profiler",
-                        help="Run dask resource profiler with indicated timestep in seconds. "
-                             "Requires --dask-profiler.",
-                        type=float, required=False, default=None)
+    """Parse the command line arguments."""
+    parser = argparse.ArgumentParser(description="Run a Trollflow2 product list on the given files.")
+    parser.add_argument("files", nargs="+", help="The files to process.")
+    parser.add_argument("-p", "--product-list", required=True, help="The product list (YAML) to run.")
+    parser.add_argument("-c", "--log-config", default=None, help="The log configuration (YAML) to use.")
     return parser.parse_args(args)
 
 
-def cli(args=None):
-    """Command line interface."""
+def main(args=None):
+    """Run the product list on the files given on the command line.
+
+    Returns:
+        The exit code: 0 on success, including when the processing was
+        stopped by a worker, 1 if the processing failed or a produced file is
+        missing or empty, and 2 if the product list is invalid.
+    """
     args = parse_args(args)
+    setup_logging(read_log_config(args.log_config))
+    try:
+        product_list = load_product_list(args.product_list)
+    except (ProductListError, OSError) as err:
+        logger.error("%s", err)
+        return 2
 
-    log_config = _read_log_config(args)
-
-    with contextlib.ExitStack() as stack:
-        stack.enter_context(logging_on(log_config))
-        logger.info("Starting Satpy.")
-        produced_files = Queue()
-        profs = []
-        if args.dask_profiler:
-            profs.append(stack.enter_context(dask.diagnostics.Profiler()))
-            if args.dask_resource_profiler:
-                profs.append(stack.enter_context(dask.diagnostics.ResourceProfiler(dt=args.dask_resource_profiler)))
-        process_files(args.files, json.loads(args.metadata, object_hook=datetime_decoder),
-                      args.product_list, produced_files)
-    if args.dask_profiler:
-        dask.diagnostics.visualize(
-            profs, show=False, save=True, filename=args.dask_profiler)
-
-
-def _read_log_config(args):
-    """Read the config."""
-    log_config = args.log_config
-    if log_config is not None:
-        with open(log_config) as fd:
-            log_config = yaml.safe_load(fd.read())
-    return log_config
+    start = time.monotonic()
+    job = Job(input_files=args.files, product_list=product_list)
+    try:
+        run_workers(job)
+    except Exception:
+        logger.exception("Processing failed.")
+        return 1
+    nominal, failed = check_results(job.produced_files, product_list.get("s3_kwargs"))
+    logger.info("Processing took %.1f seconds.", time.monotonic() - start)
+    for filename in nominal:
+        print(WRITTEN_FILE_PREFIX + filename, flush=True)
+    return 1 if failed else 0
 
 
-def datetime_decoder(datetimes):
-    """Decode datetimes to python objects."""
-    if isinstance(datetimes, list):
-        pairs = enumerate(datetimes)
-    elif isinstance(datetimes, dict):
-        pairs = datetimes.items()
-    result = []
-    for key, val in pairs:
-        if isinstance(val, str):
-            try:
-                val = datetime.fromisoformat(val)
-            except ValueError:
-                pass
-        elif isinstance(val, (dict, list)):
-            val = datetime_decoder(val)
-        result.append((key, val))
-    if isinstance(datetimes, list):
-        return [x[1] for x in result]
-    elif isinstance(datetimes, dict):
-        return dict(result)
+if __name__ == "__main__":
+    sys.exit(main())

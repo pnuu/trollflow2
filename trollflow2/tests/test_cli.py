@@ -1,198 +1,146 @@
-"""Tests for the CLI."""
+"""Tests for the satpy_cli command."""
 
-import json
 import os
-from datetime import datetime
+import sys
 from unittest import mock
 
 import pytest
-from trollsift import compose
 
-from trollflow2.cli import cli, parse_args
-from trollflow2.tests.test_launcher import pnuus_log_config
+from trollflow2.cli import WRITTEN_FILE_PREFIX, main, parse_args
+from trollflow2.tests.utils import product_list_text
 
-yaml_test_noop = """
-product_list:
-  output_dir: &output_dir
-    /mnt/output/
-  publish_topic: /MSG_0deg/L3
-  reader: seviri_l1b_hrit
-  fname_pattern:
-    "{start_time:%Y%m%d_%H%M}_{platform_name}_{areaname}_{productname}.{format}"
-  formats:
-    - format: tif
-      writer: geotiff
-  areas:
-      euro4:
-        areaname: euro4
-        products:
-          overview:
-            productname: overview
-          airmass:
-            productname: airmass
-          natural_color:
-            productname: natural_color
-          night_fog:
-            productname: night_fog
-
-workers: []
+CHAIN = """
+area: euron1
+reader: satpy_cf_nc
+output_dir: {output_dir}
+fname_pattern: "{{start_time:%Y%m%d_%H%M}}_{{platform_name}}_{{area}}_{{productname}}.{{format}}"
+products:
+  chanel_5: {{}}
+  ("chanel_5", "chanel_6"): {{productname: both, formats: [{{format: nc}}]}}
 """
 
-yaml_test_load_save = """
-product_list:
-  output_dir: &output_dir
-    {output_dir}
-  publish_topic: /MSG_0deg/L3
-  reader: satpy_cf_nc
-  fname_pattern:
-    "{file_pattern}"
-  formats:
-    - format: tif
-      writer: geotiff
-  areas:
-      null:
-        products:
-          chanel_5: {{}}
 
+def _write_product_list(tmp_path, text="", base=None, workers=None):
+    filename = tmp_path / "pl.yaml"
+    kwargs = {"base": CHAIN.format(output_dir=tmp_path / "out")} if base is None else {"base": base}
+    if workers is not None:
+        kwargs["workers"] = workers
+    filename.write_text(product_list_text(text, **kwargs))
+    return str(filename)
+
+
+def test_parse_args():
+    """Test parsing the command line arguments."""
+    args = parse_args(["-p", "pl.yaml", "-c", "log.yaml", "file1", "file2"])
+    assert args.product_list == "pl.yaml"
+    assert args.log_config == "log.yaml"
+    assert args.files == ["file1", "file2"]
+
+
+@pytest.mark.parametrize("args", [["file1"], ["-p", "pl.yaml"]])
+def test_parse_args_needs_product_list_and_files(args):
+    """Test that the product list and the files are required."""
+    with pytest.raises(SystemExit):
+        parse_args(args)
+
+
+def test_full_chain(tmp_path, cf_file, capsys):
+    """Test running the whole chain on a file, printing the produced files."""
+    assert main(["-p", _write_product_list(tmp_path), cf_file]) == 0
+    out = tmp_path / "out"
+    expected = [str(out / "20220202_1122_sat1_euron1_chanel_5.tif"), str(out / "20220202_1122_sat1_euron1_both.nc")]
+    assert all(os.path.getsize(filename) > 0 for filename in expected)
+    assert capsys.readouterr().out.splitlines() == [WRITTEN_FILE_PREFIX + filename for filename in expected]
+
+
+def test_invalid_product_list(tmp_path, caplog, capsys):
+    """Test that an invalid product list is reported at startup."""
+    assert main(["-p", _write_product_list(tmp_path, "resamplr: bilinear\n"), "file1"]) == 2
+    assert "unknown setting 'resamplr' in the root. Did you mean 'resampler'?" in caplog.text
+    assert capsys.readouterr().out == ""
+
+
+def test_missing_product_list(tmp_path, caplog):
+    """Test that a missing product list is reported."""
+    assert main(["-p", str(tmp_path / "missing.yaml"), "file1"]) == 2
+    assert "missing.yaml" in caplog.text
+
+
+def test_failed_processing(tmp_path, caplog, capsys):
+    """Test that the exit code is 1 when the processing fails."""
+    product_list = _write_product_list(tmp_path)
+    with mock.patch("trollflow2.cli.run_workers", side_effect=RuntimeError("boom")):
+        assert main(["-p", product_list, "file1"]) == 1
+    assert "Processing failed." in caplog.text
+    assert "boom" in caplog.text
+    assert capsys.readouterr().out == ""
+
+
+def test_aborted_processing(tmp_path, capsys):
+    """Test that the exit code is 0 when a worker stops the processing."""
+    product_list = _write_product_list(tmp_path, "check_metadata: {sensor: [avhrr-3]}\n", workers="""
 workers:
   - fun: !!python/name:trollflow2.plugins.create_scene
+  - fun: !!python/name:trollflow2.plugins.check_metadata
   - fun: !!python/name:trollflow2.plugins.load_composites
   - fun: !!python/name:trollflow2.plugins.resample
   - fun: !!python/name:trollflow2.plugins.save_datasets
-"""
+""")
+    with mock.patch("trollflow2.plugins.core.Scene") as scene:
+        scene.return_value.sensor_names = {"seviri"}
+        assert main(["-p", product_list, "file1"]) == 0
+    assert capsys.readouterr().out == ""
 
 
-@pytest.fixture
-def product_list_filename(tmp_path):
-    """Filename for a test product list, with contents."""
-    product_list = "my_product_list.yaml"
-    filename = os.fspath(tmp_path / product_list)
-    with open(filename, "w") as fd:
-        fd.write(yaml_test_noop)
-    return filename
+def test_failed_files(tmp_path, capsys):
+    """Test that the exit code is 1 when a produced file is empty, and only the nominal files are printed."""
+    good = tmp_path / "good.tif"
+    good.write_text("data")
+    empty = tmp_path / "empty.tif"
+    empty.write_text("")
+
+    def fake_run_workers(job):
+        job.produced_files.extend([str(good), str(empty)])
+
+    with mock.patch("trollflow2.cli.run_workers", new=fake_run_workers):
+        assert main(["-p", _write_product_list(tmp_path), "file1"]) == 1
+    assert capsys.readouterr().out.splitlines() == [WRITTEN_FILE_PREFIX + str(good)]
 
 
-def test_arg_parsing():
-    """Test parsing args."""
-    product_list = "my_product_list.yaml"
-    log_config = "my_log_config.yaml"
-    files = ["file1", "file2"]
-    res = parse_args(["-p", product_list, *files, "-c", log_config])
-    assert res.product_list == product_list
-    assert res.files == files
-    assert res.log_config == log_config
+def test_pytroll_runner_publishes_the_produced_files(tmp_path, cf_file):
+    """Test running satpy_cli with pytroll-runner, which publishes the files satpy_cli prints."""
+    from posttroll.message import Message
+    from posttroll.testing import patched_publisher
+    from pytroll_runner import run_and_publish
 
+    product_list = _write_product_list(tmp_path)
+    runner_config = tmp_path / "runner.yaml"
+    runner_config.write_text(f"""
+script:
+  command: {sys.executable} -m trollflow2.cli -p {product_list}
+subscriber_config: {{}}
+publisher_config:
+  output_files_log_regex: "{WRITTEN_FILE_PREFIX}(.*)"
+  topic: /image/euron1
+  static_metadata:
+    area: euron1
+  publisher_settings:
+    nameservers: false
+    port: 40000
+""")
+    msg = Message("/segment", "file", {"uri": cf_file, "uid": os.path.basename(cf_file), "orbit_number": 123})
+    message_file = tmp_path / "messages.txt"
+    message_file.write_text(str(msg) + "\n")
 
-def test_arg_parsing_fails_without_product_list():
-    """Test args parsing fails without a product list."""
-    log_config = "my_log_config.yaml"
-    files = ["file1", "file2"]
-    with pytest.raises(SystemExit):
-        parse_args([*files, "-c", log_config])
+    with patched_publisher() as published:
+        run_and_publish(runner_config, str(message_file))
 
-
-def test_cli_logs_starting(tmp_path, caplog, empty_product_list):
-    """Test that the cli logs satpy starting."""
-    product_list = empty_product_list
-    log_config = "my_log_config.yaml"
-    log_config_filename = os.fspath(tmp_path / log_config)
-    with open(log_config_filename, mode="w") as fd:
-        fd.write(pnuus_log_config)
-    files = ["file1", "file2"]
-    with pytest.raises(IOError):
-        cli(["-p", os.fspath(product_list), *files, "-c", log_config_filename])
-    assert "Starting Satpy." in caplog.text
-
-
-@pytest.fixture
-def empty_product_list(tmp_path):
-    """Create an empty product list."""
-    product_list = "my_product_list.yaml"
-    product_file = tmp_path / product_list
-    with open(product_file, "w"):
-        pass
-    return product_file
-
-
-def test_cli_raises_an_error_when_product_list_is_empty(tmp_path, caplog, empty_product_list):
-    """Test that the cli raises an error when the product list is empty."""
-    product_list = empty_product_list
-    files = ["file1", "file2"]
-    product_list_filename = os.fspath(tmp_path / product_list)
-    with open(product_list_filename, "w"):
-        pass
-    with pytest.raises(IOError):
-        cli(["-p", os.fspath(product_list), *files])
-    assert "check YAML file" in caplog.text
-
-
-def test_cli_starts_processing_when_files_are_provided(tmp_path, product_list_filename):
-    """Test that the cli start processing when files are provided."""
-    files = ["file1", "file2"]
-    from trollflow2.launcher import process_files
-    new_process = mock.Mock(wraps=process_files)
-    mda = {"dish": "pizza"}
-    with mock.patch("trollflow2.cli.process_files", new=new_process):
-        with mock.patch("trollflow2.cli.Queue") as q_mock:
-            cli(["-p", os.fspath(product_list_filename), "-m", json.dumps(mda), *files])
-    new_process.assert_called_once_with(files, mda, product_list_filename, q_mock.return_value)
-
-
-def test_cli_dask_profiler(product_list_filename, tmp_path):
-    """Test that dask profiles are written."""
-    from trollflow2.launcher import process_files
-    new_process = mock.Mock(wraps=process_files)
-    proffile = tmp_path / "dask-prof.html"
-    with (mock.patch("trollflow2.cli.process_files", new=new_process),
-          mock.patch("trollflow2.cli.Queue")):
-        cli(["-p", os.fspath(product_list_filename), "--dask-profiler",
-             os.fspath(proffile), "--dask-resource-profiler", "0.1",
-             "-m", json.dumps({"food": "soy"}), "aquafaba", "tempeh"])
-    assert proffile.exists()
-
-    
-def test_full_chain_cli_is_creating_output_file(tmp_path):
-    """Test that the full chain cli is creating an output file."""
-    start_time = datetime(2022, 2, 2, 11, 22)
-    end_time = datetime(2022, 2, 2, 11, 23)
-    attrs = dict(start_time=start_time, platform_name="sat1", sensor="nose", end_time=end_time)
-
-    data_filename = create_cf_data_file(attrs, tmp_path)
-
-    product_list = "my_product_list.yaml"
-    files = [data_filename]
-    product_list_filename = os.fspath(tmp_path / product_list)
-    output_file_pattern = "{start_time:%Y%m%d_%H%M}_{platform_name}_{product}.{format}"
-    with open(product_list_filename, "w") as fd:
-        fd.write(yaml_test_load_save.format(file_pattern=output_file_pattern,
-                                            output_dir=tmp_path))
-    cli(["-p", os.fspath(product_list_filename), "-m", json.dumps(attrs, default=datetime_encoder), *files])
-
-    attrs.update({"product": "chanel_5", "format": "tif"})
-
-    expected_filename = tmp_path / compose(output_file_pattern, attrs)
-
-    assert os.path.exists(expected_filename)
-
-
-def create_cf_data_file(attrs, tmp_path):
-    """Create a data file for satpy to read."""
-    import xarray as xr
-    from satpy import Scene
-    scn = Scene()
-
-    scn["chanel_5"] = xr.DataArray([[0, 1, 2], [3, 4, 5]], dims=["y", "x"], attrs=attrs)
-
-    data_filepattern = str(tmp_path / "{platform_name}-{sensor}-{start_time:%Y%m%d%H%M%S}-{end_time:%Y%m%d%H%M%S}.nc")
-
-    scn.save_dataset("chanel_5", filename=data_filepattern, writer="cf")
-
-    return compose(data_filepattern, attrs)
-
-
-def datetime_encoder(obj):
-    """Encode datetimes into iso format."""
-    try:
-        return obj.isoformat()
-    except AttributeError:
-        raise TypeError(repr(obj) + " is not JSON serializable")
+    assert len(published) == 1
+    published_msg = Message.decode(published[0])
+    assert published_msg.subject == "/image/euron1"
+    assert published_msg.type == "dataset"
+    assert [item["uri"] for item in published_msg.data["dataset"]] == [
+        str(tmp_path / "out" / "20220202_1122_sat1_euron1_both.nc"),
+        str(tmp_path / "out" / "20220202_1122_sat1_euron1_chanel_5.tif")]
+    assert published_msg.data["orbit_number"] == 123
+    assert published_msg.data["area"] == "euron1"

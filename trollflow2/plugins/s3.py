@@ -1,4 +1,4 @@
-# Copyright (c) 2019 Pytroll developers
+# Copyright (c) 2019-2026 Pytroll developers
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -12,41 +12,51 @@
 #
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>
-#
-# Workaround for unittests so that satpy and posttroll installations
-# are not necessary
+"""The S3 object storage support.
 
-"""S3 object store plugins and utilities for Trollflow2."""
+The products of a remote ``output_dir``, like ``s3://bucket/path``, are
+written to the local ``staging_zone`` by ``save_datasets``, and uploaded by
+the ``uploader`` worker. ``s3_kwargs`` are passed to
+:class:`s3fs.S3FileSystem`, eg. ``endpoint_url`` and credentials.
+"""
 
 import logging
+import os
 
-from trollflow2.dict_tools import plist_iter
+from trollflow2.schema import ROOT, Setting, worker
 
 logger = logging.getLogger(__name__)
 
 
-def uploader(job):
-    """Upload data to S3 and update the filenames.
-
-    Optionally also delete the files after the upload.
-    """
-    from trollmoves.movers import S3Mover
-
-    staging_zone = job['product_list']['product_list']['staging_zone']
-    logger.info("Uploading data to S3.")
-    for fmt, fmt_config in plist_iter(job['product_list']['product_list']):
-        local_fname = fmt_config['filename'].replace(fmt['output_dir'], staging_zone)
-        logger.debug(f"Uploading {local_fname} to {fmt['output_dir']}")
-        mover = S3Mover(local_fname, fmt['output_dir'])
-        mover.move()
-
-
-def check_s3_file(remote_file):
-    """Check that file saved in S3 is not empty."""
+def get_s3_filesystem(s3_kwargs=None):
+    """Get the S3 filesystem, created with *s3_kwargs*."""
     from s3fs import S3FileSystem
+    return S3FileSystem(**(s3_kwargs or {}))
 
-    s3 = S3FileSystem()
-    if s3.stat(remote_file)['size'] == 0:
-        logger.error("Empty file detected: %s", remote_file)
-        return True
-    return False
+
+def get_s3_file_size(uri, s3_kwargs=None):
+    """Get the size of the S3 object *uri*."""
+    return get_s3_filesystem(s3_kwargs).stat(uri)["size"]
+
+
+@worker(settings={"delete_after_upload": Setting((bool,), frozenset({ROOT}))}, after=("save_datasets",))
+def uploader(job):
+    """Upload the products written to the staging zone to their S3 ``output_dir``.
+
+    The local files are deleted after the upload, unless ``delete_after_upload`` is false.
+    """
+    product_list = job.product_list
+    to_upload = [fmt for product in job.products.values() for fmt in product.formats if fmt.staged_filename]
+    if not to_upload:
+        return
+    s3 = get_s3_filesystem(product_list.get("s3_kwargs"))
+    delete = product_list.get("delete_after_upload", default=True)
+    for fmt in to_upload:
+        logger.info("Uploading %s to %s", fmt.staged_filename, fmt.filename)
+        s3.put(fmt.staged_filename, fmt.filename)
+        if delete:
+            os.remove(fmt.staged_filename)
+        fmt.staged_filename = None
+
+
+__all__ = ["uploader"]
