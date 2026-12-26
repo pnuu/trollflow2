@@ -1,0 +1,35 @@
+# pytroll-runner configuration for running a Trollflow2 product list on
+#   incoming Posttroll messages, and publishing the produced files:
+#
+#   pytroll-runner runner.yaml -l runner_log_config.yaml
+#
+# pytroll-runner runs the command in a new process for every `file` or
+#   `dataset` message, with the files of the message appended to it.  Run a
+#   pytroll-runner for each product list.
+
+subscriber_config:
+  topics:
+    - /segment/avhrr/1b
+  # Connect directly to a publisher instead of using the nameserver
+  # nameserver: false
+  # addresses:
+  #   - tcp://localhost:40000
+
+script:
+  # The command is split on whitespace, so the paths can't contain any
+  command: satpy_cli -p /etc/trollflow2/pl.yaml -c /etc/trollflow2/log_config.yaml
+  # The number of messages processed at the same time
+  workers: 1
+
+publisher_config:
+  # satpy_cli prints a line like this for every file produced nominally
+  output_files_log_regex: "Written output file : (.*)"
+  # One `file` message is published for a single produced file, and one
+  #   `dataset` message for several, with the metadata of the incoming
+  #   message and these static metadata
+  topic: /image/euron1
+  static_metadata:
+    area: euron1
+  publisher_settings:
+    nameservers: false
+    port: 40002

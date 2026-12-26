@@ -2,8 +2,12 @@ Log configuration
 -----------------
 
 By default Trollflow2 will log everything in all the used packages and modules from DEBUG level and above
-to the console. The ``sapty_launcher.py`` has the possibility for user-defined log configuration via the `-c`
-option. The log configuration is given in a YAML file. See below for examples to build up from.
+to the console. ``satpy_cli`` has the possibility for user-defined log configuration via the `-c`
+option. The log configuration is given in a YAML file, in the format of :func:`logging.config.dictConfig`.
+See below for examples to build up from.
+
+When ``satpy_cli`` is run by pytroll-runner, everything it writes to the console is logged by pytroll-runner at
+DEBUG level, so configure either of them, not both, to log to a file.
 
 Log verbosity
 +++++++++++++

@@ -1,0 +1,108 @@
+# A Trollflow2 product list.  It configures the products of a single area;
+#   to produce images of several areas, write a product list, and run a
+#   pytroll-runner (see runner.yaml), for each of them.
+#
+# Run it on some files with:
+#
+#   satpy_cli -p pl.yaml -c log_config.yaml <files>
+#
+# Every setting below the `area` is given for all the products, and can be
+#   overridden for a product, or for a format of a product, by giving it
+#   there.  Unknown settings are errors, see the documentation for all the
+#   settings.
+
+# The area to produce the images of, as defined in areas.yaml.  Use `null`
+#   to save the data in satellite projection.
+area: euron1
+
+# Scene creation
+reader: avhrr_l1b_aapp
+# reader_kwargs:
+#   calibration_beta: 1
+
+# The file names.  The metadata of the data can be used: `start_time`,
+#   `end_time` and `sensor` of the scene, and `platform_name` of the loaded
+#   data, and `area`, `areaname`, `product`, `productname` and `format`.
+output_dir: /data/out/{areaname}
+fname_pattern: "{start_time:%Y%m%d_%H%M}_{platform_name}_{areaname}_{productname}.{format}"
+areaname: europe
+
+# The formats of the products without formats of their own.  Without a
+#   `writer`, tif is written with geotiff, nc with cf, and png and jpg with
+#   simple_image.
+formats:
+  - format: tif
+  # - format: tif
+  #   writer: ninjogeotiff
+  #   writer_kwargs:
+  #     ChannelID: 1
+
+# Write the files in a staging directory and/or with a temporary name first,
+#   and move them to their final name when they are complete
+# staging_zone: /data/staging
+# use_tmp_file: true
+
+# Composite generation is delayed until after resampling, which is faster
+#   when the products share channels.  Set to false to generate them before.
+# delay_composites: false
+# scene_load_kwargs:
+#   upper_right_corner: NE
+
+# Resampling.  The options of the resampler are given in resample_kwargs.
+resampler: nearest
+resample_kwargs:
+  radius_of_influence: 5000
+# For `area: null`, use the coarsest or the finest area of the data, or the
+#   native resampler, or save the data as they are.
+# use_coarsest_area: true
+# resampler: native
+
+# Filters, used by the corresponding workers
+# Check that the data are from these platforms, and not older than 2 hours
+check_metadata:
+  platform_name: [NOAA-19, Metop-B, Metop-C]
+  start_time: -120
+# Replace metadata values
+# metadata_aliases:
+#   platform_name:
+#     noaa19: NOAA-19
+# Skip the data covering less than 20 % of the area
+min_coverage: 20
+
+products:
+  overview: {}
+  natural_color:
+    # Remove the product if less than 10 % of the area is in daylight.  With
+    #   `check_pass: true`, only the area within the swath is considered.
+    sunlight_coverage:
+      min: 10
+      check_pass: true
+  night_overview:
+    sunlight_coverage:
+      max: 40
+  ("1", "2"):
+    # Load both channels, and save them together in one file
+    productname: visible_channels
+    formats:
+      - format: nc
+  "4":
+    productname: ir_108
+    resolution: 1000
+    # Remove the product if it has less than 40 % of the valid data expected
+    min_valid_data_fraction: 40
+
+workers:
+  - fun: !!python/name:trollflow2.plugins.create_scene
+  # - fun: !!python/name:trollflow2.plugins.metadata_alias
+  - fun: !!python/name:trollflow2.plugins.load_composites
+  # The filters needing the platform name go after load_composites
+  - fun: !!python/name:trollflow2.plugins.check_metadata
+  - fun: !!python/name:trollflow2.plugins.covers
+  - fun: !!python/name:trollflow2.plugins.check_sunlight_coverage
+  # - fun: !!python/name:trollflow2.plugins.aggregate
+  - fun: !!python/name:trollflow2.plugins.resample
+  - fun: !!python/name:trollflow2.plugins.check_valid_data_fraction
+  - fun: !!python/name:trollflow2.plugins.save_datasets
+  # Upload to S3, for an `output_dir` like s3://bucket/path, with
+  #   `staging_zone` set
+  # - fun: !!python/name:trollflow2.plugins.s3.uploader
